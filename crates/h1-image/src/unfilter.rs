@@ -108,7 +108,9 @@ pub fn unpredict(mut data: Vec<u8>, p: &PredictorParams) -> Vec<u8> {
     }
     // Decoded rows go to the front, over what has been read already.
     let bpp = p.bpp();
-    let zeros = vec![0u8; n];
+    // No row is longer than what there is, whatever the parameters say: a hundred bytes may claim
+    // to be the beginning of one of 16 GB.
+    let zeros = vec![0u8; n.min(data.len())];
     let (mut from, mut to) = (0, 0);
     while from + 1 < data.len() {
         let filter = data[from];
@@ -147,6 +149,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Rows of 16 GB, of which there are a hundred bytes.
+    #[test]
+    fn rows_longer_than_the_data() {
+        let p = PredictorParams { predictor: 15, colors: 32, bpc: 16, columns: 1 << 28 };
+        let mut data = vec![2u8];
+        data.extend(1..100u8);
+        assert_eq!(unpredict(data, &p), (1..100u8).collect::<Vec<_>>());
     }
 
     #[test]
