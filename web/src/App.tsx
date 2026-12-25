@@ -18,13 +18,15 @@ export default function App() {
   const [atento, setAtento] = useState(false)
   const [tragando, setTragando] = useState(false)
   const elegir = useRef<HTMLInputElement>(null)
+  const cartel = useRef<HTMLDivElement>(null)
   const { abrir } = lector
 
   const tragar = useCallback(
     (nombre: string, traer: () => Promise<ArrayBuffer>) => {
       setAtento(false)
       setTragando(true)
-      window.scrollTo({ top: 0 })
+      // En un móvil bajito el pelícano queda por debajo: que se le vea tragar.
+      cartel.current?.scrollIntoView({ block: innerWidth < 1024 ? "end" : "start" })
       const quieto = matchMedia("(prefers-reduced-motion: reduce)").matches
       setTimeout(() => setTragando(false), quieto ? 0 : TRAGO)
       abrir(nombre, traer)
@@ -58,7 +60,7 @@ export default function App() {
 
   return (
     <>
-      <div className={`dark relative flex min-h-svh flex-col overflow-hidden bg-black text-white ${atento ? "atento" : ""} ${tragando ? "tragando" : ""}`}>
+      <div ref={cartel} className={`dark relative flex min-h-svh flex-col overflow-hidden bg-black text-white ${atento ? "atento" : ""} ${tragando ? "tragando" : ""}`}>
         <header className="margen relative z-10 flex flex-wrap items-center gap-x-7 gap-y-1 py-5">
           <span className="mr-auto text-xl font-bold">PelicanoPDF</span>
           <nav className="flex gap-6 text-[15px]">
