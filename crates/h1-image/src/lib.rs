@@ -5,6 +5,7 @@
 //! memory are decompressed, filtered and added up in pieces, by several threads, and never held whole.
 
 mod convert;
+mod lazy;
 mod paint;
 mod reduce;
 mod resident;
@@ -17,7 +18,8 @@ use h1_core::doc::Document;
 use h1_core::object::{Dict, ObjRef, Object, Stream, StreamData};
 use h1_core::sys::pool;
 use paint::{Alpha, Canvas, Painter};
-use source::{Body, Layer, Role, Samples, expired};
+pub use lazy::Lazy;
+use source::{Access, Body, Layer, Role, Samples, expired};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -197,6 +199,27 @@ impl Image {
             }
         }
         Some(out)
+    }
+}
+
+impl Image {
+    /// The same pixels as `render`, straight and not premultiplied, to be worked out a row at a time.
+    /// `None` for the images that cannot go that way: `render` can tell what becomes of them.
+    pub fn lazy(&self, doc: &Document, src: [f64; 4], w: u32, h: u32, fill: [f32; 3], deadline: Option<Instant>) -> Option<Lazy> {
+        let [x0, y0, x1, y1] = src;
+        let sane = src.iter().all(|v| v.abs() < 1e15) && x0 < x1 && y0 < y1;
+        if self.has_alpha || !sane || w == 0 || h == 0 || w as u64 * h as u64 > MAX_OUTPUT || expired(deadline) {
+            return None;
+        }
+        let size = [self.width as f64, self.height as f64];
+        if x1 <= 0.0 || y1 <= 0.0 || x0 >= size[0] || y0 >= size[1] {
+            return None;
+        }
+        let k = [self.base.width as f64 / size[0], self.base.height as f64 / size[1]];
+        let scale = ((x1 - x0) * k[0] / w as f64).min((y1 - y0) * k[1] / h as f64);
+        let Access::Kept(base) = self.base.samples(doc, scale, deadline)? else { return None };
+        let k = [base.extent[0] / size[0], base.extent[1] / size[1]];
+        Lazy::new(base, [x0 * k[0], y0 * k[1], x1 * k[0], y1 * k[1]], w, h, fill)
     }
 }
 

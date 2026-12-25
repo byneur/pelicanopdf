@@ -7,7 +7,7 @@ use h1_core::geom::{IRect, Matrix, Rect};
 use h1_core::object::{Dict, Object, Stream};
 use h1_core::path::Path;
 use h1_core::raster::FillRule;
-use h1_image::Image;
+use h1_image::{Image, Lazy};
 
 use super::Interp;
 use crate::canvas::{Paint, Shader, Source};
@@ -20,6 +20,65 @@ const MAX_IMAGES: usize = 4096;
 const MAX_TEXELS: f64 = 4_194_304.0;
 /// A slant below this many pixels across the whole image counts as none.
 const UPRIGHT: f64 = 1e-3;
+
+/// Pixels from which an image is not worked out before it is painted.
+const LAZY: u64 = 1 << 14;
+
+/// An upright image over the pixels of `rect`, made row by row by whoever paints it.
+struct LazyShader {
+    rect: IRect,
+    rows: Lazy,
+    /// Whether columns, and rows, run backwards.
+    mirror: [bool; 2],
+}
+
+impl Shader for LazyShader {
+    fn holds(&self, note: &mut dyn FnMut(usize, usize)) {
+        let (id, bytes) = self.rows.holds();
+        note(id, bytes);
+    }
+
+    fn hides(&self, r: IRect) -> bool {
+        let (x, y) = self.rows.solid();
+        let (w, h) = self.rows.size();
+        let turn = |s: std::ops::Range<usize>, n: usize, back: bool| if back { n - s.end..n - s.start } else { s };
+        let (x, y) = (turn(x, w, self.mirror[0]), turn(y, h, self.mirror[1]));
+        let o = &self.rect;
+        !r.is_empty()
+            && r.x0 >= o.x0 + x.start as i32
+            && r.y0 >= o.y0 + y.start as i32
+            && r.x1 <= o.x0 + x.end as i32
+            && r.y1 <= o.y0 + y.end as i32
+    }
+
+    fn row(&self, y: i32, x0: i32, out: &mut [f32]) {
+        let r = &self.rect;
+        let n = (out.len() / 4) as i32;
+        let (a, b) = (x0.max(r.x0), (x0 + n).min(r.x1));
+        if y < r.y0 || y >= r.y1 || a >= b {
+            out.fill(0.0);
+            return;
+        }
+        let (head, tail) = ((a - x0) as usize * 4, (b - x0) as usize * 4);
+        out[..head].fill(0.0);
+        out[tail..].fill(0.0);
+        let j = (y - r.y0) as usize;
+        let j = if self.mirror[1] { self.rows.size().1 - 1 - j } else { j };
+        let (from, to) = ((a - r.x0) as usize, (b - r.x0) as usize);
+        self.rows.row(j, |px| {
+            let out = &mut out[head..tail];
+            if self.mirror[0] {
+                let w = px.len() / 4;
+                let back = px[(w - to) * 4..(w - from) * 4].as_chunks::<4>().0.iter().rev();
+                for (o, p) in out.as_chunks_mut::<4>().0.iter_mut().zip(back) {
+                    *o = *p;
+                }
+            } else {
+                out.copy_from_slice(&px[from * 4..to * 4]);
+            }
+        });
+    }
+}
 
 /// A texture seen through an affine map; boxes are cut to the texture, so its border does not fade.
 struct TexView {
@@ -198,7 +257,7 @@ impl Interp<'_> {
         if across || turned {
             if let Some(sh) = self.image_upright(img, &m, region, turned) {
                 let clip = self.t.gs.clip.intersect_rect(region);
-                self.image_ink(img, Arc::new(sh), |me, p| me.t.canvas.fill_clip(&clip, p));
+                self.image_ink(img, sh, |me, p| me.t.canvas.fill_clip(&clip, p));
             }
         } else if let Some(sh) = self.image_view(img, &m, region) {
             let mut edge = Path::new();
@@ -261,7 +320,7 @@ impl Interp<'_> {
 
     /// An image whose rows run along the rows of the device, or along its columns (`turned`): every
     /// pixel of `region` gets the exact mean of what it covers.
-    fn image_upright(&mut self, img: &Image, m: &Matrix, region: IRect, turned: bool) -> Option<LayerShader> {
+    fn image_upright(&mut self, img: &Image, m: &Matrix, region: IRect, turned: bool) -> Option<Arc<dyn Shader>> {
         // Device x and y each depend on one image axis: `k` pixels a sample, from `o`.
         let (kx, ky) = if turned { (m.c, m.b) } else { (m.a, m.d) };
         let span = |k: f64, o: f64, lo: i32, hi: i32| {
@@ -273,6 +332,13 @@ impl Interp<'_> {
         let (w, h) = (region.width() as u32, region.height() as u32);
         let fill = self.t.gs.fill.rgb;
         let (src, pw, ph) = if turned { ([ya, xa, yb, xb], h, w) } else { ([xa, ya, xb, yb], w, h) };
+        // Unless it is small, its rows wait for whoever paints them.
+        if !turned
+            && w as u64 * h as u64 >= LAZY
+            && let Some(rows) = img.lazy(self.doc, src, pw, ph, fill, self.deadline)
+        {
+            return Some(Arc::new(LazyShader { rect: region, rows, mirror: [kx < 0.0, ky < 0.0] }));
+        }
         let pm = img.render(self.doc, src, pw, ph, fill, self.deadline)?;
         let (w, h, pw, ph) = (w as usize, h as usize, pw as usize, ph as usize);
         let mut data = pm.data;
@@ -289,7 +355,7 @@ impl Interp<'_> {
             data = out;
         }
         let _ = ph;
-        Some(LayerShader::from_premul(region, data))
+        Some(Arc::new(LayerShader::from_premul(region, data)))
     }
 
     /// An image at any angle: the part of it that shows, as a texture at about the resolution of the

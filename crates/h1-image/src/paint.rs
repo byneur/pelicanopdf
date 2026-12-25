@@ -5,6 +5,7 @@ use crate::reduce::{Axis, Grid, Partial, Reducer, Row, edge};
 use crate::source::{Role, Samples};
 use std::marker::PhantomData;
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// What the opacity of a sample comes from when there is one for each sample of the image.
@@ -33,7 +34,7 @@ enum Mode<'a> {
 /// The image laid under the output grid, with all that is needed to work out any of its pixels.
 pub struct Painter<'a> {
     base: &'a Samples<'a>,
-    grid: Grid,
+    grid: Arc<Grid>,
     mode: Mode<'a>,
     fill: [f32; 3],
 }
@@ -131,11 +132,20 @@ impl<'a> Painter<'a> {
             x: Axis::new(x0, x1, w as usize, base.extent[0], base.shift),
             y: Axis::new(y0, y1, h as usize, base.extent[1].min(base.rows() as f64), base.shift),
         };
+        Painter::over(base, Arc::new(grid), fill)
+    }
+
+    /// With a grid that is already laid.
+    pub fn over(base: &'a Samples<'a>, grid: Arc<Grid>, fill: [f32; 3]) -> Painter<'a> {
         let mode = match base.role {
             Role::Stencil { inverted } => Mode::Stencil { inverted },
             _ => Mode::Opaque(base.conv.format()),
         };
         Painter { base, grid, mode, fill }
+    }
+
+    pub fn grid(&self) -> Arc<Grid> {
+        self.grid.clone()
     }
 
     /// Opacity from a mask over the same rectangle: its pixels are black.
@@ -241,7 +251,7 @@ impl<'a> Painter<'a> {
     }
 
     /// The pixels of an output row from its sums.
-    fn finish(&self, part: &Partial, out: &mut [f32]) {
+    pub fn finish(&self, part: &Partial, out: &mut [f32]) {
         let g = &self.grid;
         // Rows may be missing at the end of the image.
         let whole = part.first && part.last;
