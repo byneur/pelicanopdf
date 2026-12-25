@@ -19,18 +19,18 @@ use crate::panic_text;
 const HELP: &[(&str, &str)] = &[
     (
         "ver",
-        "uso: h1st0ry ver FICHERO.pdf [--puerto N] [--no-abrir] [--clave CONTRASEÑA]\n\
+        "uso: pelicanopdf ver FICHERO.pdf [--puerto N] [--no-abrir] [--clave CONTRASEÑA]\n\
          Abre el documento en el navegador. El visor termina al cerrar la pestaña o con Ctrl+C.",
     ),
-    ("info", "uso: h1st0ry info FICHERO.pdf [--clave CONTRASEÑA]\nMuestra los datos del documento."),
+    ("info", "uso: pelicanopdf info FICHERO.pdf [--clave CONTRASEÑA]\nMuestra los datos del documento."),
     (
         "texto",
-        "uso: h1st0ry texto FICHERO.pdf [-p 1-3,7] [--clave CONTRASEÑA]\n\
+        "uso: pelicanopdf texto FICHERO.pdf [-p 1-3,7] [--clave CONTRASEÑA]\n\
          Escribe el texto en la salida, con un salto de página (FF) entre página y página.",
     ),
     (
         "dibujar",
-        "uso: h1st0ry dibujar FICHERO.pdf -o SALIDA.png [-p N] [--ancho PX | --ppp N] [--clave CONTRASEÑA]\n\
+        "uso: pelicanopdf dibujar FICHERO.pdf -o SALIDA.png [-p N] [--ancho PX | --ppp N] [--clave CONTRASEÑA]\n\
          Dibuja una página en un fichero .png o .ppm; a 150 puntos por pulgada si no se dice otra cosa.",
     ),
 ];
@@ -373,12 +373,12 @@ mod tests {
 
     #[test]
     fn only_the_words_are_orders() {
-        for line in ["h1st0ry", "h1st0ry a.pdf", "h1st0ry a.pdf 200 pre 1", "h1st0ry ver.pdf 200 pre 1", "h1st0ry VER a.pdf"] {
+        for line in ["pelicanopdf", "pelicanopdf a.pdf", "pelicanopdf a.pdf 200 pre 1", "pelicanopdf ver.pdf 200 pre 1", "pelicanopdf VER a.pdf"] {
             assert_eq!(run(&args(line)), None, "{line}");
         }
-        assert_eq!(run(&args("h1st0ry ver")), Some(2));
-        assert_eq!(run(&args("h1st0ry info --ayuda")), Some(0));
-        assert_eq!(run(&args("h1st0ry info /no/existe.pdf")), Some(1));
+        assert_eq!(run(&args("pelicanopdf ver")), Some(2));
+        assert_eq!(run(&args("pelicanopdf info --ayuda")), Some(0));
+        assert_eq!(run(&args("pelicanopdf info /no/existe.pdf")), Some(1));
     }
 
     #[test]

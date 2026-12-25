@@ -1,9 +1,14 @@
-# Avisos de terceros
+# Procedencia y avisos de terceros
 
-El código de H1st0ry PDF es propio y se publica con licencia MIT o Apache-2.0, a elegir
-([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)). No enlaza ninguna biblioteca de
-terceros: solo la biblioteca estándar de Rust. El binario sí lleva dentro estos datos ajenos, cada
-uno con su licencia:
+**PelicanoPDF es una obra derivada de [H1st0ry PDF](https://github.com/felipe9962/h1st0ry-pdf)**, de
+felipe9962 («The H1st0ry PDF authors»): parte de su versión 0.1.6 (commit
+`97d980986afb311d50ac5bb28e501fbd60748a7c`), publicada con licencia MIT o Apache-2.0, a elegir. Suyo es casi
+todo el motor. Los crates conservan su prefijo `h1-` para que se vea de dónde vienen, y el primer commit de
+este repositorio es su código sin cambios: todo lo que hemos hecho nosotros es lo que viene después.
+
+PelicanoPDF se publica con las mismas licencias ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)),
+con su aviso de copyright intacto. No enlaza ninguna biblioteca de terceros. El binario lleva dentro estos
+datos ajenos, cada uno con su licencia:
 
 | Qué | Para qué | Licencia |
 |---|---|---|

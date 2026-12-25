@@ -71,7 +71,7 @@ async function ask(what, params = {}, options = {}) {
         continue;
       }
       lost = true;
-      note('El visor se ha cerrado. Ábrelo de nuevo con «h1st0ry ver».', 0);
+      note('El visor se ha cerrado. Ábrelo de nuevo con «pelicanopdf ver».', 0);
       throw new Refusal(0, 'cerrado');
     }
     if (!answer.ok) throw new Refusal(answer.status, await answer.text());

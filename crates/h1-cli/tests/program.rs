@@ -30,14 +30,14 @@ struct Place(PathBuf);
 
 impl Place {
     fn new(name: &str) -> Place {
-        let dir = std::env::temp_dir().join(format!("h1st0ry-{}-{name}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("pelicanopdf-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.pdf"), sample()).unwrap();
         Place(dir)
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_h1st0ry")).args(args).current_dir(&self.0).stdin(Stdio::null()).output().unwrap()
+        Command::new(env!("CARGO_BIN_EXE_pelicanopdf")).args(args).current_dir(&self.0).stdin(Stdio::null()).output().unwrap()
     }
 
     fn file(&self, name: &str) -> Vec<u8> {
@@ -70,13 +70,13 @@ fn the_adapter_is_the_same() {
         let o = p.run(few);
         assert_eq!(o.status.code(), Some(2));
         assert_eq!(out(&o), "");
-        assert_eq!(o.stderr, b"uso: h1st0ry FICHERO.pdf LADO_PX PREFIJO PAGINA [PAGINA...]\n");
+        assert_eq!(o.stderr, b"uso: pelicanopdf FICHERO.pdf LADO_PX PREFIJO PAGINA [PAGINA...]\n");
     }
 
     let o = p.run(&["a.pdf", "300", "x", "1", "2"]);
     assert_eq!(o.status.code(), Some(0));
     let lines: Vec<String> = out(&o).lines().map(timeless).collect();
-    let motor = format!("{{\"paso\":\"motor\",\"nombre\":\"H1st0ry\",\"version\":\"{}\"}}", env!("CARGO_PKG_VERSION"));
+    let motor = format!("{{\"paso\":\"motor\",\"nombre\":\"PelicanoPDF\",\"version\":\"{}\"}}", env!("CARGO_PKG_VERSION"));
     assert_eq!(
         lines,
         [

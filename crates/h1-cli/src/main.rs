@@ -1,4 +1,4 @@
-//! `h1st0ry FILE.pdf SIDE_PX PREFIX PAGE [PAGE...]`
+//! `pelicanopdf FILE.pdf SIDE_PX PREFIX PAGE [PAGE...]`
 //!
 //! Opens the document once and draws each page with its longest side at
 //! SIDE_PX pixels into `PREFIX_pN.ppm`. One JSON line per step goes to the
@@ -18,7 +18,7 @@ use h1_render::{Fine, Renderer};
 
 mod ordenes;
 
-const NAME: &str = "H1st0ry";
+const NAME: &str = "PelicanoPDF";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Deep but legal nesting (forms, patterns) recurses; the stack is only committed as it is used.
 const STACK: usize = 1 << 30;
@@ -63,7 +63,7 @@ fn run(args: Vec<OsString>) -> i32 {
         return code;
     }
     if args.len() < 5 {
-        eprintln!("uso: h1st0ry FICHERO.pdf LADO_PX PREFIJO PAGINA [PAGINA...]");
+        eprintln!("uso: pelicanopdf FICHERO.pdf LADO_PX PREFIJO PAGINA [PAGINA...]");
         return 2;
     }
     let side: u32 = args[2].to_string_lossy().trim().parse().unwrap_or(0);
@@ -87,14 +87,14 @@ fn run(args: Vec<OsString>) -> i32 {
     emit(format!("{{\"paso\":\"abrir\",\"s\":{:.6},\"paginas\":{}}}", t.elapsed().as_secs_f64(), count));
 
     let mut renderer = Renderer::new(doc);
-    // H1ST0RY_FINO=nunca|siempre takes the second, finer drawing of a page out of the renderer's hands.
-    match std::env::var("H1ST0RY_FINO").as_deref() {
+    // PELICANO_FINO=nunca|siempre takes the second, finer drawing of a page out of the renderer's hands.
+    match std::env::var("PELICANO_FINO").as_deref() {
         Ok("nunca") => renderer.fine = Fine::Never,
         Ok("siempre") => renderer.fine = Fine::Always,
         _ => {}
     }
-    // H1ST0RY_PLAZO=segundos is how long a page may take to be read; 0, as long as it takes.
-    let patience = match std::env::var("H1ST0RY_PLAZO").ok().and_then(|v| v.trim().parse::<f64>().ok()) {
+    // PELICANO_PLAZO=segundos is how long a page may take to be read; 0, as long as it takes.
+    let patience = match std::env::var("PELICANO_PLAZO").ok().and_then(|v| v.trim().parse::<f64>().ok()) {
         Some(s) if s > 0.0 => Duration::try_from_secs_f64(s).ok(),
         Some(_) => None,
         None => Some(PAGE_TIME),
@@ -123,7 +123,7 @@ fn run(args: Vec<OsString>) -> i32 {
                     img.height,
                     if img.partial { ",\"parcial\":true" } else { "" }
                 ));
-                if std::env::var_os("H1ST0RY_TRAZA").is_some() {
+                if std::env::var_os("PELICANO_TRAZA").is_some() {
                     eprintln!("pagina {n}: cruces {} por mil, trabajo {}, pase fino {}", img.met, img.work, if img.fine { "sí" } else { "no" });
                 }
                 let name = format!("{prefix}_p{n}.ppm");

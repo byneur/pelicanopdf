@@ -1,13 +1,13 @@
 [package]
-name = "h1st0ry"
-description = "H1st0ry PDF: lector de PDF y adaptador de pdf-arena"
+name = "pelicanopdf"
+description = "PelicanoPDF: lector de PDF y adaptador de pdf-arena"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [[bin]]
-name = "h1st0ry"
+name = "pelicanopdf"
 path = "src/main.rs"
 
 [features]

@@ -1,0 +1,16 @@
+{
+  "id": "pelicanopdf",
+  "orden": 99,
+  "nota": "deriva de H1st0ry, en Rust; imágenes por filas",
+  "autor": "byneur",
+  "repo": "https://github.com/byneur/pelicanopdf",
+  "comando": "estandar",
+  "parientes": [
+    {
+      "de": "h1st0ry",
+      "tipo": "deriva",
+      "que": "Parte de H1st0ry PDF 0.1.6: todo el motor menos el dibujo de imágenes",
+      "prueba": "https://github.com/byneur/pelicanopdf/blob/v0.1.0/NOTICE.md"
+    }
+  ]
+}
