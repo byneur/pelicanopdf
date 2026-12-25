@@ -1674,6 +1674,21 @@ fn knockout_px(d: &mut [f32], ga: Option<&mut f32>, backdrop: Option<[f32; 4]>, 
 
 fn span_general(layer: &mut Layer, sc: &mut Scratch, y: i32, x0: i32, x1: i32, s: Span<'_>, p: &Paint<'_>) {
     let n = (x1 - x0) as usize;
+    // What nothing is seen through takes the place of what was there: straight or premultiplied,
+    // opaque colours are the same.
+    if let (Source::Shader(sh), Span::Solid) = (&p.src, &s)
+        && p.alpha >= 1.0
+        && p.blend == Blend::Normal
+        && p.smask.is_none()
+        && !layer.knockout
+        && layer.ga.is_none()
+        && n >= 8
+        && sh.hides(IRect { x0, y0: y, x1, y1: y + 1 })
+    {
+        let o = layer.offset(x0, y);
+        sh.row(y, x0, &mut layer.px[o..o + n * 4]);
+        return;
+    }
     // Shape (pure coverage) and opacity.
     sc.shape.clear();
     match s {
