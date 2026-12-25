@@ -3,7 +3,8 @@
 # PelicanoPDF
 
 Un lector de PDF en Rust, sin dependencias, que se traga lo que le eches. Compite en
-[pdf-arena](https://pdf-arena.com/).
+[pdf-arena](https://pdf-arena.com/), y se puede probar sin instalar nada en
+[su web](https://byneur.github.io/pelicanopdf/) ([código](web)).
 
 **Deriva de [H1st0ry PDF](https://github.com/felipe9962/h1st0ry-pdf) 0.1.6, de felipe9962**: el analizador, el
 intérprete, las fuentes, los códecs y el rasterizador son suyos, y sin ese trabajo este pelícano no volaría.

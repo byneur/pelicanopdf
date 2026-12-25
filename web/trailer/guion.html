@@ -1,0 +1,314 @@
+<!doctype html>
+<meta charset="utf-8" />
+<!-- El tráiler, fotograma a fotograma: pintar(t) dibuja el segundo t. Lo graba grabar.mjs. -->
+<style>
+  @font-face {
+    font-family: Archivo;
+    src: url(../node_modules/@fontsource-variable/archivo/files/archivo-latin-wdth-normal.woff2);
+    font-weight: 100 900;
+    font-stretch: 62% 125%;
+  }
+  body { margin: 0; background: #000; }
+  canvas { display: block; }
+</style>
+<canvas width="1920" height="1080"></canvas>
+<script type="module">
+  const W = 1920, H = 1080
+  const c = document.querySelector("canvas").getContext("2d")
+  const { PI, sin, cos, min, max, abs, floor, exp } = Math
+  const tope = (v, a = 0, b = 1) => min(b, max(a, v))
+  /** De 0 a 1 entre los segundos a y b. */
+  const paso = (t, a, b) => tope((t - a) / (b - a))
+  const suave = (u) => u * u * (3 - 2 * u)
+  const frena = (u) => 1 - (1 - u) ** 4
+  const acelera = (u) => u ** 3
+  const azar = (n) => { const x = sin(n * 127.1 + 311.7) * 43758.5453; return x - floor(x) }
+
+  const SILUETA = new Path2D("M27.500 13.500C26.500 9.800 23.300 7.500 19.500 7.500 14.500 7.500 11 11.300 11 16c0 6.500 6.500 9.500 6.500 14.500C17.500 36 6 38 4 55c-.1 1 .5 1.500 1.400 1.500H27c8 0 13-5.500 13-12.500C40 37 28 36 26.500 26 29 31 34.500 34 39.500 34 48.500 34 56 29 58.500 22.300c.9.9 1.500 2 1.700 3.300 1.300-2.800.6-5.700-2.200-6.900z")
+  /** El pelícano con el punto (px, py) del logo, de 64 x 64, en (x, y) y a `e` píxeles por unidad. */
+  function pelicano(x, y, e, { px = 32, py = 32, giro = 0, color = "#fff", linea = 0, bulto = -1 } = {}) {
+    c.save()
+    c.translate(x, y); c.rotate(giro); c.scale(e, e); c.translate(-px, -py)
+    c.fillStyle = c.strokeStyle = color
+    if (linea) { c.lineWidth = linea / e; c.stroke(SILUETA) } else c.fill(SILUETA)
+    if (bulto >= 0 && bulto <= 1) {
+      const [bx, by] = garganta(bulto)
+      c.beginPath(); c.arc(bx, by, 7, 0, 2 * PI); c.fill()
+    }
+    c.restore()
+  }
+  const CUELLO = [[50, 25], [40, 25], [30, 21], [22.5, 18.5], [21, 24], [22, 30], [22.8, 37], [23, 46]]
+  function garganta(u) {
+    const v = u * (CUELLO.length - 1), i = min(CUELLO.length - 2, floor(v)), f = v - i
+    return [0, 1].map((k) => CUELLO[i][k] * (1 - f) + CUELLO[i + 1][k] * f)
+  }
+
+  function letra(tam, peso = 800, ancho = "extra-condensed") {
+    c.font = `${peso} ${tam}px Archivo`
+    c.fontStretch = ancho
+    c.textAlign = "center"; c.textBaseline = "alphabetic"
+  }
+  /** Rótulo entre los segundos a y b: aparece del negro, se acerca despacio y se va. */
+  function rotulo(t, a, b, lineas, { tam = 190, y = H / 2, entra = 0.7, sale = 0.45, seco = false, sombra = false } = {}) {
+    if (t < a || t > b) return
+    const ve = seco ? 1 : suave(paso(t, a, a + entra)), va = 1 - suave(paso(t, b - sale, b))
+    const u = (t - a) / (b - a)
+    c.save()
+    c.globalAlpha = ve * va
+    c.translate(W / 2, y)
+    const e = (seco ? 1 + 0.5 * exp(-(t - a) * 16) : 1) * (0.97 + 0.07 * u)
+    c.scale(e, e)
+    if (!seco && ve < 1) c.filter = `blur(${(1 - ve) * 14}px)`
+    letra(tam)
+    c.letterSpacing = `${-0.012 * tam}px`
+    c.fillStyle = "#fff"
+    if (sombra) { c.shadowColor = "#000"; c.shadowBlur = 60 }
+    const alto = tam * 0.9
+    lineas.forEach((l, i) => {
+      const yy = (i - (lineas.length - 1) / 2) * alto + tam * 0.35
+      c.fillText(l, 0, yy)
+      if (sombra) c.fillText(l, 0, yy)
+    })
+    c.restore()
+  }
+  const temblor = (t, golpes, fuerza = 26) => {
+    let a = 0
+    for (const g of golpes) if (t >= g) a = max(a, exp(-(t - g) * 7))
+    const n = floor(t * 30)
+    return [(azar(n) - 0.5) * 2 * fuerza * a, (azar(n + 99) - 0.5) * 2 * fuerza * a]
+  }
+
+  // ---------------------------------------------------------------- escenas
+  const cargar = (f) => new Promise((ok, mal) => { const i = new Image(); i.onload = () => ok(i); i.onerror = mal; i.src = f })
+  const FOTOS = {}
+  function foto(id, u, { zoom = 1.25, acerca = 0.25, giro = 0.05, x = 0, y = 0, luz = 1 } = {}) {
+    const i = FOTOS[id], e = (W / i.width) * (zoom + acerca * u)
+    c.save()
+    c.globalAlpha = luz
+    c.translate(W / 2 + x * u, H / 2 + y * u); c.rotate(giro * (u - 0.5)); c.scale(e, e)
+    c.imageSmoothingQuality = "high"
+    c.drawImage(i, -i.width / 2, -i.height / 2)
+    c.restore()
+  }
+  const MONSTRUOS = [
+    { t: 9, id: "gigapixel", l: ["Una imagen", "de 6 GB"], o: { y: 120 } },
+    { t: 11, id: "infinito", l: ["Un millón", "de páginas"], o: { zoom: 1.75, acerca: 0.6, giro: -0.12 } },
+    { t: 13, id: "malla", l: ["36 millones", "de triángulos"], o: { giro: 0.16, acerca: 0.4 } },
+  ]
+  // Cortes de más de un tercio de segundo: nada parpadea deprisa.
+  const RAFAGA = ["oraculo", "cebolla", "ovillo", "guiones", "babel"]
+
+  function monstruos(t) {
+    if (t >= 9 && t < 15) {
+      const m = MONSTRUOS[floor((t - 9) / 2)], u = (t - m.t) / 2
+      const [dx, dy] = temblor(t, [m.t], 34)
+      c.save(); c.translate(dx, dy)
+      foto(m.id, frena(tope(u * 1.1)) * 0.6 + u * 0.4, { ...m.o, luz: 0.92 })
+      const g = c.createRadialGradient(W / 2, H / 2, 200, W / 2, H / 2, 1000)
+      g.addColorStop(0, "rgba(0,0,0,.5)"); g.addColorStop(1, "rgba(0,0,0,.12)")
+      c.fillStyle = g; c.fillRect(-50, -50, W + 100, H + 100)
+      c.restore()
+      rotulo(t, m.t + 0.12, m.t + 2.2, m.l, { tam: 250, seco: true, sombra: true })
+    } else if (t >= 15 && t < 17) {
+      const k = floor((t - 15) / 0.4), u = (t - 15 - k * 0.4) / 0.4
+      const [dx, dy] = temblor(t, [15 + k * 0.4], 20 + 6 * k)
+      c.save(); c.translate(dx, dy)
+      foto(RAFAGA[k], u, { zoom: 1.2 + 0.25 * k, acerca: 0.35, giro: 0.1 * (-1) ** k })
+      c.restore()
+    }
+  }
+
+  function chan(t) {
+    const i = t >= 25.3 ? 2 : t >= 24.65 ? 1 : 0, t0 = [24, 24.65, 25.3][i]
+    const [dx, dy] = temblor(t, [t0], 30), u = t - t0
+    // Tres primeros planos: la cabeza, el pico y la bolsa.
+    const v = [
+      { px: 20, py: 16, e: 62, x: 0.36 },
+      { px: 57, py: 22, e: 78, x: 0.6 },
+      { px: 36, py: 27, e: 50, x: 0.5 },
+    ][i]
+    pelicano(W * v.x + dx, H / 2 + dy, v.e * (1.12 - 0.12 * frena(tope(u * 3)) + 0.05 * u), { px: v.px, py: v.py, giro: [0.03, -0.05, 0][i] })
+    c.fillStyle = `rgba(0,0,0,${i === 2 ? suave(paso(t, 25.9, 26.5)) : 0})`
+    c.fillRect(0, 0, W, H)
+  }
+
+  const VERSO = "UN LECTOR PARA GOBERNARLOS A TODOS · UN LECTOR PARA ENCONTRARLOS · "
+  /** El anillo, con su inscripción por fuera y, más apagada, por dentro. */
+  function anillo(x, y, r, { gira = 0, tumba = 0.32, ladea = 0, luz = 1, brasa = 1 } = {}) {
+    c.save()
+    c.translate(x, y); c.rotate(ladea); c.globalAlpha = luz
+    const alto = r * 0.3
+    const cara = (delante) => {
+      const [a0, a1] = delante ? [0, PI] : [PI, 2 * PI]
+      const g = c.createLinearGradient(-r, 0, r, 0)
+      const k = delante ? 1 : 0.45
+      for (const [p, l] of [[0, 20], [0.12, 120], [0.24, 45], [0.5, 26], [0.72, 60], [0.88, 190], [1, 30]]) g.addColorStop(p, `rgb(${l * k},${l * k},${l * k})`)
+      c.beginPath()
+      c.ellipse(0, -alto / 2, r, r * tumba, 0, a0, a1, false)
+      c.ellipse(0, alto / 2, r, r * tumba, 0, a1, a0, true)
+      c.closePath()
+      c.fillStyle = g; c.fill()
+      c.strokeStyle = `rgba(255,255,255,${0.75 * k})`; c.lineWidth = max(1, r * 0.007)
+      for (const s of [-1, 1]) { c.beginPath(); c.ellipse(0, (s * alto) / 2, r, r * tumba, 0, a0, a1); c.stroke() }
+      c.letterSpacing = "0px"
+      // Del tamaño justo para dar la vuelta entera
+      letra(100, 700, "semi-condensed")
+      const anchos = [...VERSO].map((l) => c.measureText(l).width), total = anchos.reduce((p, q) => p + q)
+      const tam = (100 * 2 * PI * r) / total
+      letra(tam, 700, "semi-condensed")
+      c.shadowColor = "#fff"; c.shadowBlur = r * 0.05 * brasa
+      let llevo = 0
+      for (let i = 0; i < VERSO.length; i++) {
+        const vuelta = ((llevo + anchos[i] / 2) / total) * 2 * PI
+        llevo += anchos[i]
+        // Por dentro va escrita al derecho para quien la mira desde aquí
+        const a = (delante ? -vuelta : vuelta) + gira
+        const s = sin(a), co = cos(a)
+        if (s > 0.02 !== delante || abs(s) < 0.02) continue
+        c.save()
+        c.translate(co * r, s * r * tumba + tam * 0.35)
+        // Cada letra, tangente al aro: se estrecha hacia los bordes.
+        c.transform(abs(s), (delante ? -1 : 1) * co * tumba, 0, 1, 0, 0)
+        c.fillStyle = `rgba(255,255,255,${(delante ? 1 : 0.35) * brasa})`
+        c.fillText(VERSO[i], 0, 0)
+        c.restore()
+      }
+      c.shadowBlur = 0
+    }
+    cara(false); cara(true)
+    c.restore()
+  }
+
+  // Donde cae el anillo, y donde queda el pelícano que se lo traga
+  const PICO = { x: 1190, y: 520, e: 15 }
+  function escenaAnillo(t) {
+    if (t < 36.2) {
+      const ve = suave(paso(t, 26.7, 28.2)), u = paso(t, 26.7, 36.2)
+      const r = 470 + 260 * suave(u)
+      const g = c.createRadialGradient(W / 2, 600, 50, W / 2, 600, 1100)
+      g.addColorStop(0, `rgba(255,255,255,${0.1 * ve})`); g.addColorStop(1, "rgba(255,255,255,0)")
+      c.fillStyle = g; c.fillRect(0, 0, W, H)
+      anillo(W / 2, 640 - 20 * sin(t * 1.1), r, { gira: PI / 2 + t * 0.42, tumba: 0.3 + 0.05 * sin(t * 0.8), ladea: -0.07 + 0.03 * sin(t * 0.6), luz: ve * (1 - paso(t, 35.9, 36.2)), brasa: suave(paso(t, 27.6, 29.5)) })
+      const r2 = { tam: 118, y: 250, entra: 0.5, sale: 0.35, sombra: true }
+      rotulo(t, 26.9, 29.5, ["Un lector para gobernarlos a todos"], r2)
+      rotulo(t, 29.6, 31.7, ["Un lector para encontrarlos"], r2)
+      rotulo(t, 31.8, 34.3, ["Un lector para tragarlos a todos"], r2)
+      rotulo(t, 34.4, 36.2, ["y en la oscuridad dibujarlos"], r2)
+    } else {
+      // Cae desde arriba, y el pico lo recoge
+      const cae = paso(t, 36.5, 38.15), dentro = t > 38.15
+      const alza = suave(paso(t, 36.2, 37.4))
+      const giro = dentro ? -0.12 * exp(-(t - 38.15) * 5) + 0.1 * sin(tope((t - 38.15) * 4, 0, PI)) : -0.12 * alza
+      const y = H + 420 - (420 + H - PICO.y) * alza
+      if (!dentro) anillo(PICO.x + 60, -260 + (PICO.y + 200) * acelera(cae) ** 0.7, 170 - 60 * cae, { gira: t * 7, tumba: 0.34, ladea: 0.25 + cae * 0.9 })
+      pelicano(PICO.x - 40, y, PICO.e, { px: 48, py: 24, giro, bulto: dentro ? (t - 38.15) / 0.75 : -1 })
+      c.fillStyle = `rgba(0,0,0,${suave(paso(t, 38.92, 39.05))})`; c.fillRect(0, 0, W, H)
+    }
+  }
+
+  const P = 39.4, ECO = 44, PASO = 0.62
+  function pam(t) {
+    if (t < P) return
+    const u = t - P
+    const [dx, dy] = temblor(t, [P, P + 1.8], 46)
+    const e = 10.4 * (1 + 1.6 * exp(-u * 13)) * (1 + 0.012 * u)
+    const nombre = suave(paso(t, P + 1.8, P + 1.95))
+    const x = W / 2 + dx, y = H / 2 - 20 + dy - 135 * frena(paso(t, P + 1.6, P + 2.1))
+    // Resplandor de detrás
+    const g = c.createRadialGradient(x, y, 20, x, y, 900)
+    g.addColorStop(0, `rgba(255,255,255,${0.5 * exp(-u * 1.5) + 0.07})`); g.addColorStop(1, "rgba(255,255,255,0)")
+    c.fillStyle = g; c.fillRect(0, 0, W, H)
+    // Onda de choque
+    for (const [r0, v, a] of [[0, 2100, 1], [0, 1300, 0.5]]) {
+      const r = r0 + v * (1 - exp(-u * 1.8))
+      c.strokeStyle = `rgba(255,255,255,${a * exp(-u * 3)})`; c.lineWidth = 2 + 60 * exp(-u * 5)
+      c.beginPath(); c.ellipse(x, y, r, r * 0.96, 0, 0, 2 * PI); c.stroke()
+    }
+    // Esquirlas: páginas rotas que salen despedidas
+    for (let i = 0; i < 170; i++) {
+      const a = azar(i) * 2 * PI, v = 260 + 1500 * azar(i + 500) ** 2, r = v * (1 - exp(-u * 1.7)) + 60
+      const tam = 5 + 26 * azar(i + 900) ** 2, l = exp(-u * (0.55 + azar(i + 70)))
+      c.save()
+      c.translate(x + cos(a) * r, y + sin(a) * r * 0.75 + 34 * u * u)
+      c.rotate(a + u * 7 * (azar(i + 30) - 0.5)); c.scale(1, abs(cos(u * 4 * azar(i + 12) + i)))
+      c.fillStyle = `rgba(255,255,255,${l * 0.9})`; c.fillRect(-tam / 2, -tam * 0.7, tam, tam * 1.4)
+      c.restore()
+    }
+    // Los ecos del graznido, también a la vista
+    for (let k = 1; k < 8; k++) {
+      const d = t - (ECO + k * PASO)
+      if (d < 0) continue
+      const a = 0.95 * 0.84 ** (k - 1) * exp(-d * 1.1)
+      if (a > 0.005) pelicano(x, y, e * (1 + 0.1 * k + 0.3 * (1 - exp(-d * 2))), { linea: 5, color: `rgba(255,255,255,${a})` })
+    }
+    const grazna = (a, l) => (t > a && t < a + l ? sin((PI * (t - a)) / l) : 0)
+    const g1 = grazna(ECO, 0.34) + 1.25 * grazna(ECO + 0.39, 0.62)
+    pelicano(x, y + 6 * g1, e * (1 + 0.02 * g1), { px: 32, py: 32, giro: -0.11 * g1 + 0.012 * g1 * sin(t * 90) })
+    if (nombre) {
+      c.save()
+      c.globalAlpha = nombre
+      const z = 1 + 0.35 * exp(-(t - P - 1.8) * 14)
+      c.translate(W / 2 + dx, 860 + dy); c.scale(z, z)
+      letra(210); c.letterSpacing = "-3px"; c.fillStyle = "#fff"; c.fillText("PelicanoPDF", 0, 0)
+      c.restore()
+      c.save()
+      c.globalAlpha = suave(paso(t, P + 2.9, P + 3.6))
+      letra(50, 500, "normal"); c.letterSpacing = "0px"; c.fillStyle = "#fff"
+      c.fillText("Se traga lo que le eches", W / 2, 955)
+      c.restore()
+    }
+    c.fillStyle = `rgba(255,255,255,${exp(-u * 9)})`; c.fillRect(0, 0, W, H)
+  }
+
+  const GRANO = [...Array(6)].map((_, k) => {
+    const o = new OffscreenCanvas(480, 270), x = o.getContext("2d"), d = x.createImageData(480, 270)
+    let s = 7 + k * 7919
+    for (let i = 0; i < d.data.length; i += 4) {
+      s = (s * 1103515245 + 12345) & 0x7fffffff
+      d.data[i] = d.data[i + 1] = d.data[i + 2] = (s >> 16) & 255; d.data[i + 3] = 255
+    }
+    x.putImageData(d, 0, 0)
+    return o
+  })
+
+  function pintar(t) {
+    c.setTransform(1, 0, 0, 1, 0, 0); c.globalAlpha = 1; c.filter = "none"
+    c.fillStyle = "#000"; c.fillRect(0, 0, W, H)
+    rotulo(t, 1.5, 4.7, ["En 2027"], { tam: 300, entra: 1.1 })
+    rotulo(t, 5.0, 8.6, ["los PDF", "serán monstruos"], { tam: 270, entra: 0.25, sale: 0.8 })
+    monstruos(t)
+    rotulo(t, 17.8, 20.5, ["Y solo uno", "tendrá hambre"], { tam: 220, entra: 0.9 })
+    if (t >= 20.8 && t < 24) {
+      // Sale despacio de la oscuridad
+      const u = (t - 20.8) / 3.2
+      c.save()
+      c.globalAlpha = suave(paso(t, 20.8, 23)) * (1 - paso(t, 23.75, 23.95))
+      pelicano(W * 0.47, H + 60 - 130 * u, 19 + 2 * u, { px: 32, py: 32 })
+      c.restore()
+      rotulo(t, 21.3, 23.95, ["El mejor lector de PDF"], { tam: 200, y: 330, entra: 0.9, sale: 0.2 })
+    }
+    if (t >= 24 && t < 26.6) chan(t)
+    if (t >= 26.6 && t < 39.05) escenaAnillo(t)
+    pam(t)
+    // Viñeta, grano y bandas de cine, que se abren con el PAMMM
+    if (t >= 9 && t < 17) {
+      const v = c.createRadialGradient(W / 2, H / 2, 500, W / 2, H / 2, 1150)
+      v.addColorStop(0, "rgba(0,0,0,0)"); v.addColorStop(1, "rgba(0,0,0,.5)")
+      c.fillStyle = v; c.fillRect(0, 0, W, H)
+    }
+    c.globalCompositeOperation = "overlay"; c.globalAlpha = 0.1; c.imageSmoothingEnabled = false
+    const n = floor(t * 24)
+    c.drawImage(GRANO[n % 6], -azar(n) * 200, -azar(n + 5) * 100, W * 1.15, H * 1.15)
+    c.globalCompositeOperation = "source-over"; c.globalAlpha = 1; c.imageSmoothingEnabled = true
+    const banda = 138 * (1 - frena(paso(t, P, P + 0.35)))
+    c.fillStyle = "#000"; c.fillRect(0, 0, W, banda); c.fillRect(0, H - banda, W, banda)
+    c.fillStyle = `rgba(0,0,0,${suave(paso(t, 48.6, 49.8))})`; c.fillRect(0, 0, W, H)
+  }
+
+  await document.fonts.load("800 100px Archivo")
+  for (const id of ["gigapixel", "infinito", "malla", ...RAFAGA]) FOTOS[id] = await cargar(`../public/monstruos/${id}.webp`)
+  window.pintar = pintar
+  window.fotograma = (t) => { pintar(t); return c.canvas.toDataURL("image/jpeg", 0.95).slice(23) }
+  window.listo = true
+  if (location.hash === "#ver") { const t0 = performance.now(); const f = () => { pintar(((performance.now() - t0) / 1000) % 50); requestAnimationFrame(f) }; f() }
+</script>

@@ -1,0 +1,22 @@
+[package]
+name = "pelicano-web"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+h1-core = { path = "../../crates/h1-core" }
+h1-render = { path = "../../crates/h1-render" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[workspace]

@@ -1,0 +1,157 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "@fontsource-variable/archivo/wdth.css";
+
+@custom-variant dark (&:is(.dark *));
+
+/* Blanco y negro, como el logo: el color lo ponen los PDFs. */
+:root {
+  color-scheme: light;
+  --background: #fff;
+  --foreground: #000;
+  --card: #fff;
+  --card-foreground: #000;
+  --popover: #fff;
+  --popover-foreground: #000;
+  --primary: #000;
+  --primary-foreground: #fff;
+  --secondary: #ededed;
+  --secondary-foreground: #000;
+  --muted: #ededed;
+  --muted-foreground: #595959;
+  --accent: #ededed;
+  --accent-foreground: #000;
+  --destructive: #000;
+  --border: #000;
+  --input: #000;
+  --ring: #767676;
+  --radius: 0rem;
+}
+
+.dark {
+  color-scheme: dark;
+  --background: #000;
+  --foreground: #fff;
+  --primary: #fff;
+  --primary-foreground: #000;
+  --secondary: #242424;
+  --secondary-foreground: #fff;
+  --muted: #1c1c1c;
+  --muted-foreground: #b0b0b0;
+  --accent: #242424;
+  --accent-foreground: #fff;
+  --border: #4a4a4a;
+  --input: #4a4a4a;
+}
+
+@theme inline {
+  --font-sans: "Archivo Variable", "Helvetica Neue", Arial, sans-serif;
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --radius-sm: 0rem;
+  --radius-md: 0rem;
+  --radius-lg: 0rem;
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+  html {
+    scroll-behavior: smooth;
+  }
+  body {
+    @apply bg-black text-foreground font-sans text-[17px] leading-relaxed antialiased;
+  }
+  a,
+  button {
+    @apply outline-offset-4;
+  }
+}
+
+/* Titulares: la misma Archivo, estrecha y muy negra. */
+@utility cartel {
+  font-stretch: 62%;
+  font-weight: 800;
+  line-height: 0.86;
+  letter-spacing: -0.015em;
+  text-wrap: balance;
+}
+
+@utility margen {
+  padding-inline: max(1.25rem, 4vw);
+}
+
+/* El bulto que baja por el cuello mientras traga. */
+.bulto {
+  offset-path: path("M52 25 C44 26 36 24 28 20 C22 17 20 20 21.500 27 C22.500 33 23 38 23 47");
+  offset-rotate: 0deg;
+  opacity: 0;
+}
+.tragando .bulto {
+  animation: tragar 1.1s cubic-bezier(0.5, 0, 0.6, 1) both;
+}
+.pelicano {
+  transform-origin: 35% 90%;
+  transition: transform 0.35s cubic-bezier(0.3, 1.6, 0.5, 1);
+}
+.atento .pelicano {
+  transform: rotate(-5deg) scale(1.03);
+}
+.tragando .pelicano {
+  animation: cabezada 1.1s ease-in-out both;
+}
+@keyframes tragar {
+  0% {
+    offset-distance: 0%;
+    opacity: 1;
+  }
+  90% {
+    opacity: 1;
+  }
+  100% {
+    offset-distance: 100%;
+    opacity: 0;
+  }
+}
+@keyframes cabezada {
+  0% {
+    transform: rotate(-5deg) scale(1.03);
+  }
+  25% {
+    transform: rotate(-9deg) scale(1.03);
+  }
+  60% {
+    transform: rotate(2deg);
+  }
+  100% {
+    transform: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .pelicano,
+  .tragando .pelicano,
+  .tragando .bulto {
+    animation: none;
+    transition: none;
+  }
+}
