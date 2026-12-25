@@ -42,6 +42,8 @@ struct Last {
 #[derive(Default)]
 struct Room {
     scratch: Scratch,
+    /// The image that `scratch` was last used for.
+    whose: u64,
     /// Whole rows added up, and how many can still be.
     whole: Vec<u16>,
     cols: Vec<f32>,
@@ -138,7 +140,11 @@ impl Lazy {
             return false;
         }
         let len = (xb - xa) * nc;
-        let Room { scratch, whole, cols, dear, deep } = room;
+        if room.whose != self.id {
+            room.whose = self.id;
+            room.scratch.forget();
+        }
+        let Room { scratch, whole, cols, dear, deep, .. } = room;
         cols.resize(len, 0.0);
         let mut tmp = Vec::new();
         let mut pending = 0;

@@ -1327,3 +1327,65 @@ fn jbig2() {
         }
     }
 }
+
+/// Rows made on demand are those of `render`, whatever the samples are like, in any order, and with
+/// those of other images in between: a thread keeps its buffers from one to the next.
+#[test]
+fn rows_on_demand() {
+    let mut rng = Rng(77);
+    let tint = "[/Separation/Spot/DeviceCMYK<</FunctionType 2/Domain[0 1]/C0[0 0 0 0]/C1[0.1 0.8 0.5 0.2]/N 1.5>>]";
+    let spaces: [(&str, usize, &str); 10] = [
+        ("/DeviceGray", 1, ""),
+        ("/DeviceGray", 1, "/Decode[1 0]"),
+        ("/DeviceRGB", 3, ""),
+        ("/DeviceRGB", 3, "/Decode[1 0 0 1 0.2 0.7]"),
+        ("/DeviceCMYK", 4, ""),
+        ("/DeviceCMYK", 4, "/Decode[1 0 1 0 1 0 1 0]"),
+        (tint, 1, ""),
+        ("[/Indexed/DeviceRGB 1<ff8000003060>]", 1, "/Decode[0 1]"),
+        ("[/Lab<</WhitePoint[0.95 1 1.09]>>]", 3, ""),
+        ("/DeviceRGB", 3, "/Decode[0 1 0 1 1 0]"),
+    ];
+    for round in 0..60 {
+        let mut streams = Vec::new();
+        for (cs, nc, more) in &spaces {
+            let bpc = [1, 2, 4, 8, 8, 16][rng.below(6)];
+            // Few samples, or enough to be added up whole rows at a time, past what 16 bits hold.
+            let (w, h) = if round % 10 == 0 { (1 + rng.below(9), 300 + rng.below(400)) } else { (1 + rng.below(40), 1 + rng.below(40)) };
+            // Few different values, for what is remembered of one image to be asked for by another.
+            let data = (0..(w * nc * bpc).div_ceil(8) * h).map(|_| [0, 0x55, 0xff, 0x81][rng.below(4)]).collect();
+            streams.push((
+                format!("/Type/XObject/Subtype/Image/Width {w}/Height {h}/BitsPerComponent {bpc}/ColorSpace{cs}{more}"),
+                data,
+            ));
+        }
+        let doc = document(&streams);
+        let mut all = Vec::new();
+        for i in 0..streams.len() {
+            let img = load(&doc, i as u32).unwrap();
+            let r = rng.rect(img.width as usize, img.height as usize);
+            let (w, h) = (1 + rng.below(30) as u32, 1 + rng.below(30) as u32);
+            let fill = [0.2, 0.4, 0.6];
+            let want = img.render(&doc, r, w, h, fill, None).unwrap();
+            if let Some(got) = img.lazy(&doc, r, w, h, fill, None) {
+                all.push((i, got, want));
+            }
+        }
+        assert!(all.len() > 3, "{} went that way", all.len());
+        for step in 0..400 {
+            let (i, got, want) = &all[rng.below(all.len())];
+            let (w, h) = (want.width as usize, want.height as usize);
+            let j = if step % 2 == 0 { step / 2 % h } else { rng.below(h) };
+            let (cols, rows) = got.solid();
+            got.row(j, |px| {
+                for x in 0..w {
+                    let (a, b) = (&px[x * 4..][..4], &want.data[(j * w + x) * 4..][..4]);
+                    let ctx = || format!("round {round}, {:?}, pixel {x} {j}: {a:?} and {b:?}", streams[*i].0);
+                    assert!((a[3] - b[3]).abs() < 1e-5, "{}", ctx());
+                    assert!((0..3).all(|c| (a[c] * a[3] - b[c]).abs() < 2e-5), "{}", ctx());
+                    assert!(!(cols.contains(&x) && rows.contains(&j)) || b[3] > 0.9999, "{}", ctx());
+                }
+            });
+        }
+    }
+}

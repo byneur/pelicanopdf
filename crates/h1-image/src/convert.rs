@@ -64,6 +64,13 @@ pub struct Scratch {
     cache: Vec<(u64, [u16; 3])>,
 }
 
+impl Scratch {
+    /// Before going on to another image: the colours remembered are those of one colour space.
+    pub fn forget(&mut self) {
+        self.cache.clear();
+    }
+}
+
 pub fn to16(v: f32) -> u16 {
     // NaN ends up as 0.
     (v.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16
