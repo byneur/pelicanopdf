@@ -92,6 +92,33 @@ pub struct Rows {
     samples: Arc<Samples<'static>>,
     grid: Arc<Grid>,
     fill: [f32; 3],
+    over: Over,
+}
+
+/// De dónde sale la opacidad de una imagen que se pinta por filas.
+enum Over {
+    /// No deja ver nada.
+    Nothing,
+    /// De la propia imagen: del flujo, o de su color clave.
+    Own,
+    /// De una máscara con la misma rejilla.
+    Same(Arc<Samples<'static>>, Blend),
+    /// De una con la suya.
+    Crossed(Arc<Samples<'static>>, Arc<paint::Cuts>, Blend),
+}
+
+/// Lo que ocupan, como mucho, las muestras de una imagen que espera a pintarse por filas aunque sus
+/// píxeles ocuparan menos.
+const WAITING: usize = 64 << 20;
+
+/// `painter` con la opacidad que `base` lleva dentro, si la lleva.
+fn with_own<'a>(painter: Painter<'a>, base: &'a Samples<'a>) -> Painter<'a> {
+    match &base.alpha {
+        Some((a, true)) => painter.with_alpha(Alpha::Bytes(a), Blend::Done),
+        Some((a, false)) => painter.with_alpha(Alpha::Bytes(a), Blend::Straight),
+        None if base.conv.key.is_some() => painter.with_alpha(Alpha::Key, Blend::Straight),
+        None => painter,
+    }
 }
 
 impl Rows {
@@ -100,13 +127,24 @@ impl Rows {
         (self.grid.x.spans.len(), self.grid.y.spans.len())
     }
 
-    /// What tells its samples from any others, and the bytes that they take.
-    pub fn held(&self) -> (usize, usize) {
-        let bytes = match &self.samples.body {
-            Body::Bytes(b) => b.len(),
-            Body::Flate { .. } => 0,
+    /// What tells its samples from any others, and the bytes that they take; and those of its mask.
+    pub fn held(&self) -> impl Iterator<Item = (usize, usize)> {
+        let mask = match &self.over {
+            Over::Same(m, _) | Over::Crossed(m, ..) => Some(m),
+            Over::Nothing | Over::Own => None,
         };
-        (Arc::as_ptr(&self.samples) as usize, bytes)
+        [Some(&self.samples), mask].into_iter().flatten().map(|s| {
+            let bytes = match &s.body {
+                Body::Bytes(b) => b.len(),
+                Body::Flate { .. } => 0,
+            };
+            (Arc::as_ptr(s) as usize, bytes)
+        })
+    }
+
+    /// Whether the image may let something through where it is.
+    pub fn sheer(&self) -> bool {
+        !matches!(self.over, Over::Nothing)
     }
 
     /// The fraction of each column of pixels that lies on the image, and that of each row. The image
@@ -119,10 +157,16 @@ impl Rows {
     /// not times the opacity.
     pub fn draw(&self, rows: Range<usize>, out: &mut [f32]) {
         let rows = rows.start.min(self.size().1)..rows.end.min(self.size().1);
-        if self.add_up(rows.clone(), out) {
+        if !self.sheer() && self.add_up(rows.clone(), out) {
             return;
         }
         let p = Painter::laid(&self.samples, self.grid.clone(), self.fill);
+        let p = match &self.over {
+            Over::Nothing => p,
+            Over::Own => with_own(p, &self.samples),
+            Over::Same(m, blend) => p.with_alpha(Alpha::Mask(m), *blend),
+            Over::Crossed(m, cuts, blend) => p.crossed(m, cuts.clone(), *blend),
+        };
         let canvas = Canvas::part(&p, rows.start, out).straight(true);
         if !rows.is_empty() {
             let mut worker = p.worker(rows.clone());
@@ -235,9 +279,9 @@ impl Image {
     /// [`Image::render`] with the colour of each pixel as it is, and not times its opacity: what
     /// [`h1_core::simd::unpremultiply`] makes of those pixels, made as they are drawn.
     ///
-    /// With `by_rows`, of an image and the pixels made from it the lesser is what is kept: an image
-    /// that lets nothing through, has every sample in memory and takes less room there than its
-    /// pixels would is given as it is, to draw the pixels as they are needed.
+    /// With `by_rows`, an image that has every sample in memory, and those of its mask, is given as it
+    /// is, to draw the pixels as they are needed: by many threads at once, and with those of the
+    /// other images of the page. Not one whose samples take much more room than its pixels would.
     #[allow(clippy::too_many_arguments)]
     pub fn render_straight(
         &self,
@@ -295,16 +339,27 @@ impl Image {
         }
 
         let rect = inside(base);
+        let few = |s: &Samples<'_>| matches!(&s.body, Body::Bytes(b) if b.len() < WAITING.max(len * std::mem::size_of::<f32>()));
         if by_rows
-            && self.mask.is_none()
             && let Access::Kept(kept) = &access
             && kept.role == Role::Colour
-            && kept.alpha.is_none()
-            && kept.conv.key.is_none()
-            && matches!(&kept.body, Body::Bytes(b) if b.len() < len * std::mem::size_of::<f32>())
+            && few(kept)
         {
-            let grid = Painter::new(kept, rect, w, h, fill).grid();
-            return Some(Straight::Rows(Rows { samples: kept.clone(), grid, fill }));
+            let painter = Painter::new(kept, rect, w, h, fill);
+            let grid = painter.grid();
+            let over = match &mask {
+                None if kept.alpha.is_none() && kept.conv.key.is_none() => Some(Over::Nothing),
+                None => Some(Over::Own),
+                Some((Access::Kept(m), blend)) if few(m) && m.same_grid(kept) => Some(Over::Same(m.clone(), *blend)),
+                Some((Access::Kept(m), blend)) if few(m) && paint::can_cross(kept, m, w, h) => {
+                    let cuts = painter.with_mask(m, rect, *blend).cuts();
+                    cuts.map(|c| Over::Crossed(m.clone(), c, *blend))
+                }
+                Some(_) => None,
+            };
+            if let Some(over) = over {
+                return Some(Straight::Rows(Rows { samples: kept.clone(), grid, fill, over }));
+            }
         }
         let mut out = Pixmap { width: w, height: h, data: zeros(len)? };
         let painter = Painter::new(base, rect, w, h, fill);
@@ -323,12 +378,7 @@ impl Image {
                     painter
                 }
             }
-            None => match &base.alpha {
-                Some((a, true)) => painter.with_alpha(Alpha::Bytes(a), Blend::Done),
-                Some((a, false)) => painter.with_alpha(Alpha::Bytes(a), Blend::Straight),
-                None if base.conv.key.is_some() => painter.with_alpha(Alpha::Key, Blend::Straight),
-                None => painter,
-            },
+            None => with_own(painter, base),
         };
         // With an opacity still to come, the colours wait for it.
         paint_as(&painter, base, &mut out.data, straight && late.is_none(), deadline)?;

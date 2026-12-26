@@ -1361,7 +1361,7 @@ fn rows_drawn_as_they_are_asked_for() {
         };
         kept += 1;
         assert_eq!(rows.size(), (w, h), "{what}");
-        assert!(iw * ih * nc < w * h * 16, "{what}");
+        assert!(!rows.sheer(), "{what}");
         let mut all = vec![7.0f32; h * w * 4];
         rows.draw(0..h, &mut all);
         assert!(near(&all, &whole.data), "{what}");
@@ -1385,4 +1385,41 @@ fn rows_drawn_as_they_are_asked_for() {
         }
     }
     assert!(kept > 40, "{kept}");
+}
+
+/// Lo mismo con lo que deja ver a través: una máscara de su tamaño o de otro, o un color clave.
+#[test]
+fn las_filas_con_opacidad_son_las_de_la_imagen_entera() {
+    let mut rng = Rng(0x0716);
+    let fill = [0.2, 0.4, 0.9];
+    let mut kept = [0; 3];
+    for case in 0..180 {
+        let (iw, ih) = (1 + rng.below(12), 1 + rng.below(12));
+        let kind = case % 3;
+        let (mw, mh) = if kind == 0 { (iw, ih) } else { (1 + rng.below(20), 1 + rng.below(20)) };
+        let matte = if case % 2 == 0 { "/Matte[0.1 0.2 0.3]" } else { "" };
+        let extra = if kind == 2 { "/Mask[0 128 0 200 0 255]" } else { "/SMask 4 0 R" };
+        let doc = document(&[
+            (format!("/Width {iw}/Height {ih}/BitsPerComponent 8/ColorSpace/DeviceRGB{extra}"), rng.bytes(iw * ih * 3)),
+            (format!("/Width {mw}/Height {mh}/BitsPerComponent 8/ColorSpace/DeviceGray{matte}"), rng.bytes(mw * mh)),
+        ]);
+        let img = load(&doc, 0).unwrap();
+        assert!(img.has_alpha, "{case}");
+        let (w, h) = (1 + rng.below(iw * 5), 1 + rng.below(ih * 5));
+        let src = rng.rect(iw, ih);
+        let what = format!("{case}: {iw}x{ih} por {mw}x{mh} {src:?} {w}x{h}");
+        let Some(Straight::Pixels(whole)) = img.render_straight(&doc, src, w as u32, h as u32, fill, false, None) else { panic!("{what}") };
+        let Some(Straight::Rows(rows)) = img.render_straight(&doc, src, w as u32, h as u32, fill, true, None) else { continue };
+        kept[kind] += 1;
+        assert!(rows.sheer() && rows.held().count() == if kind == 2 { 1 } else { 2 }, "{what}");
+        for _ in 0..6 {
+            let a = rng.below(h);
+            let b = a + 1 + rng.below(h - a);
+            let mut out = vec![7.0f32; (b - a) * w * 4];
+            rows.draw(a..b, &mut out);
+            let same = out.iter().zip(&whole.data[a * w * 4..b * w * 4]).all(|(x, y)| x.to_bits() == y.to_bits());
+            assert!(same, "{what}: filas {a}..{b}");
+        }
+    }
+    assert!(kept.iter().all(|&k| k > 40), "{kept:?}");
 }

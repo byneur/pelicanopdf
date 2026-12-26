@@ -247,7 +247,7 @@ impl ImageRows {
             let r = self.rect;
             let (across, down) = self.rows.covers();
             let (w, h) = (across.len(), down.len());
-            if w == 0 || h == 0 {
+            if w == 0 || h == 0 || self.rows.sheer() {
                 return IRect::EMPTY;
             }
             let hides = |x: usize, y: usize| (across[x] * down[y]) as f32 >= OPAQUE;
@@ -274,8 +274,9 @@ impl ImageRows {
 
 impl Shader for ImageRows {
     fn holds(&self, note: &mut dyn FnMut(usize, usize)) {
-        let (id, bytes) = self.rows.held();
-        note(id, bytes);
+        for (id, bytes) in self.rows.held() {
+            note(id, bytes);
+        }
     }
 
     fn hides(&self, r: IRect) -> bool {

@@ -28,7 +28,7 @@ enum Mode<'a> {
     /// Colours times the opacities on the same grid.
     Same(Alpha<'a>, Blend),
     /// Colours times the opacities on another grid.
-    Crossed { mask: &'a Samples<'a>, x: Cross, y: Cross, runs: Runs, blend: Blend },
+    Crossed { mask: &'a Samples<'a>, cuts: Arc<Cuts>, blend: Blend },
 }
 
 /// The image laid under the output grid, with all that is needed to work out any of its pixels.
@@ -112,6 +112,13 @@ impl Runs {
     }
 }
 
+/// Cómo se cortan entre sí las celdas, las muestras de la imagen y las de su máscara, en los dos ejes.
+pub struct Cuts {
+    x: Cross,
+    y: Cross,
+    runs: Runs,
+}
+
 /// The sum of many opacities.
 fn sum16(v: &[u16]) -> u64 {
     v.chunks(4096).map(|c| c.iter().map(|&a| a as u32).sum::<u32>() as u64).sum()
@@ -162,15 +169,28 @@ impl<'a> Painter<'a> {
     }
 
     /// With a mask that has its own size.
-    pub fn with_mask(mut self, mask: &'a Samples<'a>, src: [f64; 4], blend: Blend) -> Painter<'a> {
+    pub fn with_mask(self, mask: &'a Samples<'a>, src: [f64; 4], blend: Blend) -> Painter<'a> {
         let [x0, y0, x1, y1] = src;
         let (w, h) = (self.grid.x.spans.len(), self.grid.y.spans.len());
         let shifts = [self.base.shift, mask.shift];
         let x = Cross::new(x0, x1, w, self.base.extent[0], mask.extent[0], shifts);
         let y = Cross::new(y0, y1, h, self.base.extent[1], mask.extent[1], shifts);
         let runs = Runs::new(&x);
-        self.mode = Mode::Crossed { mask, x, y, runs, blend };
+        self.crossed(mask, Arc::new(Cuts { x, y, runs }), blend)
+    }
+
+    /// Con una máscara cuyos cortes ya están hechos.
+    pub fn crossed(mut self, mask: &'a Samples<'a>, cuts: Arc<Cuts>, blend: Blend) -> Painter<'a> {
+        self.mode = Mode::Crossed { mask, cuts, blend };
         self
+    }
+
+    /// Los cortes con la máscara, para otro pintor de lo mismo.
+    pub fn cuts(&self) -> Option<Arc<Cuts>> {
+        match &self.mode {
+            Mode::Crossed { cuts, .. } => Some(cuts.clone()),
+            _ => None,
+        }
     }
 
     /// Rows of samples that are needed.
@@ -204,7 +224,7 @@ impl<'a> Painter<'a> {
         let cols = (g.x.hi - g.x.lo) as u64 * self.base.conv.packing.nc as u64;
         let base = cols * (g.y.hi - g.y.lo) as u64 + 4 * w as u64 * h as u64;
         match &self.mode {
-            Mode::Crossed { x, y, .. } => base + 4 * x.pieces.len() as u64 * y.pieces.len() as u64,
+            Mode::Crossed { cuts, .. } => base + 4 * cuts.x.pieces.len() as u64 * cuts.y.pieces.len() as u64,
             Mode::Same(..) => 8 * base,
             _ => base,
         }
@@ -226,7 +246,8 @@ impl<'a> Painter<'a> {
     /// Someone to give rows to, for output rows `cells`.
     pub fn worker(&self, cells: Range<usize>) -> Worker<'_> {
         let how = match &self.mode {
-            Mode::Crossed { mask, x, y, runs, blend } => {
+            Mode::Crossed { mask, cuts, blend } => {
+                let Cuts { x, y, runs } = &**cuts;
                 let at = if cells.start == 0 { 0 } else { y.ends[cells.start - 1] as usize };
                 How::Cross(Crosser {
                     mask,
