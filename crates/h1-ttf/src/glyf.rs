@@ -99,18 +99,19 @@ pub(crate) fn detect_loca_format(
         let short_len = entries * 2;
         let long_len = entries * 4;
         let min_g = usize::from(n > 0);
-        let short_ok = loca_looks_valid(loca, LocaFormat::Short, glyf_len, min_g);
-        let long_ok = loca_looks_valid(loca, LocaFormat::Long, glyf_len, min_g);
+        // Leer toda la tabla, dos veces, solo si su longitud no lo dice ya.
+        let short_ok = || loca_looks_valid(loca, LocaFormat::Short, glyf_len, min_g);
+        let long_ok = || loca_looks_valid(loca, LocaFormat::Long, glyf_len, min_g);
 
         match head_fmt {
             Some(0) => {
                 if loca.len() == short_len {
                     return LocaFormat::Short;
                 }
-                if loca.len() == long_len && (long_ok || !short_ok) {
+                if loca.len() == long_len && (long_ok() || !short_ok()) {
                     return LocaFormat::Long;
                 }
-                if !short_ok && long_ok && loca.len() >= long_len {
+                if !short_ok() && long_ok() && loca.len() >= long_len {
                     return LocaFormat::Long;
                 }
                 return LocaFormat::Short;
@@ -119,25 +120,25 @@ pub(crate) fn detect_loca_format(
                 if loca.len() == long_len {
                     return LocaFormat::Long;
                 }
-                if loca.len() == short_len && (short_ok || !long_ok) {
+                if loca.len() == short_len && (short_ok() || !long_ok()) {
                     return LocaFormat::Short;
                 }
-                if !long_ok && short_ok && loca.len() < long_len {
+                if !long_ok() && short_ok() && loca.len() < long_len {
                     return LocaFormat::Short;
                 }
                 return LocaFormat::Long;
             }
             _ => {
-                if loca.len() == long_len && (long_ok || !short_ok) {
+                if loca.len() == long_len && (long_ok() || !short_ok()) {
                     return LocaFormat::Long;
                 }
-                if loca.len() == short_len && (short_ok || !long_ok) {
+                if loca.len() == short_len && (short_ok() || !long_ok()) {
                     return LocaFormat::Short;
                 }
-                if long_ok && !short_ok {
+                if long_ok() && !short_ok() {
                     return LocaFormat::Long;
                 }
-                if short_ok && !long_ok {
+                if short_ok() && !long_ok() {
                     return LocaFormat::Short;
                 }
                 return if glyf_len > 131_070 || loca.len().is_multiple_of(4) {

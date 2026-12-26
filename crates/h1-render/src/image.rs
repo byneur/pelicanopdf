@@ -378,12 +378,26 @@ struct Look {
     left: usize,
 }
 
+/// Dónde empieza `op` en `s` por primera vez. Casi ningún byte es su primera letra: solo donde lo es se
+/// miran las demás.
+fn find(s: &[u8], op: &[u8]) -> Option<usize> {
+    let (&first, rest) = op.split_first()?;
+    let mut at = 0;
+    while let Some(k) = s[at..].iter().position(|&b| b == first) {
+        at += k + 1;
+        if s[at..].starts_with(rest) {
+            return Some(at - 1);
+        }
+    }
+    None
+}
+
 /// The names that `content` gives right before the operator `op`, each once.
 fn names_before(content: &[u8], op: &[u8]) -> Vec<Name> {
     let space = |b: &u8| matches!(b, 0 | 9 | 10 | 12 | 13 | 32);
     let mut names: Vec<Name> = Vec::new();
     let mut at = 1;
-    while let Some(k) = content.get(at..).and_then(|rest| rest.windows(op.len()).position(|w| w == op)) {
+    while let Some(k) = content.get(at..).and_then(|rest| find(rest, op)) {
         let here = at + k;
         at = here + op.len();
         if content.get(at).is_some_and(|b| !space(b)) {
