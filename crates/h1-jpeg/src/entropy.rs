@@ -172,6 +172,9 @@ pub struct ScanOutcome {
     pub latched_marker: Option<u8>,
 }
 
+/// The DC, AC and quantisation tables of each component of a scan.
+pub type SequentialTables<'a> = Vec<(&'a HuffmanTable, &'a HuffmanTable, &'a QuantTable)>;
+
 /// Validates and extracts per-scan-component tables for sequential decoding.
 pub(crate) fn resolve_sequential_tables<'a>(
     frame: &FrameHeader,
@@ -179,7 +182,7 @@ pub(crate) fn resolve_sequential_tables<'a>(
     dc_tables: &'a [Option<HuffmanTable>; 4],
     ac_tables: &'a [Option<HuffmanTable>; 4],
     qtables: &'a [Option<QuantTable>; 4],
-) -> Result<Vec<(&'a HuffmanTable, &'a HuffmanTable, &'a QuantTable)>, Error> {
+) -> Result<SequentialTables<'a>, Error> {
     let mut resolved = Vec::with_capacity(scan.components.len());
     for sc in &scan.components {
         let dc = dc_tables[usize::from(sc.dc_table)]

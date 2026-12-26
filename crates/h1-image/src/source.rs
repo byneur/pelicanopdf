@@ -22,6 +22,8 @@ const MAX_BYTES: usize = 1 << 30;
 /// that came out of an image codec.
 const KEEP_PLAIN: usize = STREAMED;
 const KEEP_CODED: usize = 256 << 20;
+/// Pixels from which an image is decoded by several threads while others decode others.
+const SHARED: u64 = 1 << 20;
 /// Longest row accepted, in components: each thread holds a few unpacked.
 const MAX_ROW: u64 = 1 << 24;
 const MAX_PIXELS: u64 = 1 << 28;
@@ -589,8 +591,10 @@ impl Layer {
         let info = h1_jpeg::info(&data).ok();
         let transform = self.codec_params.as_ref().and_then(|d| doc.key_int(d, b"ColorTransform")).map(|v| v != 0);
         let limits = h1_jpeg::Limits { max_pixels: believable(data.len()), max_alloc_bytes: MAX_BYTES, until: deadline };
-        let pool = h1_core::sys::pool();
-        let out = h1_jpeg::decode_abreast(&data, transform, 1 << level, &limits, pool.width(), &|n, f| pool.run(n, f)).ok()?;
+        // Where others are at other images, only a large one is worth more threads.
+        let small = self.width as u64 * (self.height as u64) < SHARED;
+        let threads = if small && h1_core::sys::shared_out() { 1 } else { h1_core::sys::abreast() };
+        let out = h1_jpeg::decode_abreast(threads, &data, transform, 1 << level, &limits).ok()?;
         let nc = out.components as usize;
         let mut bytes = out.data;
         let cs = self.space_for(nc, ColorSpace::device(if nc == 2 { 1 } else { nc }), &mut bytes)?;
@@ -766,11 +770,6 @@ impl Layer {
             _ => 1 << 24,
         };
         (pixels <= most && !self.is_cached() && self.level_for(doc, 1.0) == 0).then_some(pixels)
-    }
-
-    /// Whether its decoder shares the work out among threads.
-    pub fn shares(&self) -> bool {
-        matches!(self.codec, Codec::Dct)
     }
 
     /// Whether its samples are kept in memory.

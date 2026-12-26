@@ -609,8 +609,7 @@ fn test_malformed_headers_and_limits() {
     // Tight max_alloc_bytes
     let tiny_limits = Limits {
         max_pixels: 1 << 28,
-        max_alloc_bytes: 100,
-        until: None,
+        max_alloc_bytes: 100, until: None
     };
     assert!(matches!(
         decode(&valid, None, 1, &tiny_limits),
@@ -620,8 +619,7 @@ fn test_malformed_headers_and_limits() {
     // Tight max_pixels
     let tiny_px = Limits {
         max_pixels: 100,
-        max_alloc_bytes: 1 << 20,
-        until: None,
+        max_alloc_bytes: 1 << 20, until: None
     };
     assert!(matches!(
         decode(&valid, None, 1, &tiny_px),
@@ -868,4 +866,42 @@ fn test_deterministic_mutation_fuzz_25000() {
         iterations - ok_count
     );
     assert!(ok_count > 1000, "sanity check: expected many mutated files to still decode");
+}
+
+/// With several threads the pixels are those of one, whatever the image and whatever is wrong with it.
+#[test]
+fn threads_do_not_change_the_pixels() {
+    let files: [(&str, &[u8]); 7] = [
+        ("420", include_bytes!("data/large_420.jpg")),
+        ("422", include_bytes!("data/large_422.jpg")),
+        ("444", include_bytes!("data/large_444.jpg")),
+        ("420 with restarts", include_bytes!("data/large_420_restarts.jpg")),
+        ("420 progressive", include_bytes!("data/large_420_progressive.jpg")),
+        ("grey", include_bytes!("data/large_grey.jpg")),
+        ("cmyk", include_bytes!("data/large_cmyk.jpg")),
+    ];
+    let limits = h1_jpeg::Limits::default();
+    let same = |what: &str, data: &[u8]| {
+        for scale in [1, 2, 4, 8] {
+            let one = h1_jpeg::decode(data, None, scale, &limits).map(|d| (d.width, d.height, d.components, d.data));
+            for threads in [2, 5] {
+                let many = h1_jpeg::decode_abreast(threads, data, None, scale, &limits).map(|d| (d.width, d.height, d.components, d.data));
+                assert!(one == many, "{what}, at 1/{scale} with {threads} threads");
+            }
+        }
+    };
+    let mut seed = 1u32;
+    for (name, file) in files {
+        same(name, file);
+        for cut in [file.len() / 3, file.len() - 40] {
+            same(&format!("{name} cut at {cut}"), &file[..cut]);
+        }
+        for _ in 0..4 {
+            let mut bad = file.to_vec();
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let at = 700 + seed as usize % (bad.len() - 700);
+            bad[at] ^= 1 << (seed >> 29);
+            same(&format!("{name} with byte {at} changed"), &bad);
+        }
+    }
 }

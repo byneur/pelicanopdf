@@ -2,9 +2,8 @@
 //! what can be read, and the same refusal for what cannot.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::{Decoded, Each, Error, Limits, Share, decode, decode_abreast, decode_with};
+use crate::{Decoded, Error, Limits, Share, decode, decode_abreast, decode_with};
 
 const NAMES: [&str; 16] = [
     "gray.jpg",
@@ -34,31 +33,6 @@ fn limits() -> Limits {
     Limits { max_pixels: 1 << 22, max_alloc_bytes: 64 << 20, until: None }
 }
 
-/// Calls on three threads, each taking the next number nobody has taken.
-fn threads(total: usize, f: &(dyn Fn(usize) + Sync)) {
-    let next = AtomicUsize::new(0);
-    std::thread::scope(|s| {
-        for _ in 0..3 {
-            s.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= total {
-                        break;
-                    }
-                    f(i);
-                }
-            });
-        }
-    });
-}
-
-/// Calls from the last number to the first.
-fn backwards(total: usize, f: &(dyn Fn(usize) + Sync)) {
-    for i in (0..total).rev() {
-        f(i);
-    }
-}
-
 fn same(a: &Result<Decoded, Error>, b: &Result<Decoded, Error>) -> bool {
     match (a, b) {
         (Ok(a), Ok(b)) => (a.width, a.height, a.components) == (b.width, b.height, b.components) && a.data == b.data,
@@ -67,10 +41,10 @@ fn same(a: &Result<Decoded, Error>, b: &Result<Decoded, Error>) -> bool {
     }
 }
 
-/// Whether sharing out `data` with `room` MCU rows kept at a time gives what not sharing it gives.
-fn agrees(data: &[u8], transform: Option<bool>, scale: u8, room: usize, each: Each<'_>) -> bool {
+/// Whether sharing out `data` in runs of `room` MCU rows gives what not sharing it gives.
+fn agrees(data: &[u8], transform: Option<bool>, scale: u8, room: usize) -> bool {
     let plain = decode(data, transform, scale, &limits());
-    let shared = decode_with(data, transform, scale, &limits(), Some(Share { width: 3, each, room: Some(room) }));
+    let shared = decode_with(data, transform, scale, &limits(), Share { threads: 3, runs_of: Some(room) });
     same(&plain, &shared)
 }
 
@@ -345,9 +319,8 @@ fn the_files_at_every_size_however_many_rows_are_kept() {
         for scale in [1u8, 2, 4, 8] {
             for transform in [None, Some(true), Some(false)] {
                 for room in [1usize, 2, 3, 5, 1000] {
-                    assert!(agrees(&data, transform, scale, room, &backwards), "{name} 1/{scale} {transform:?} room {room}");
+                    assert!(agrees(&data, transform, scale, room), "{name} 1/{scale} {transform:?} room {room}");
                 }
-                assert!(agrees(&data, transform, scale, 2, &threads), "{name} 1/{scale} {transform:?} on threads");
             }
         }
     }
@@ -363,9 +336,8 @@ fn images_of_every_shape() {
         let scale = [1u8, 2, 4, 8][round % 4];
         let transform = [None, Some(true), Some(false)][round / 4 % 3];
         let room = 1 + rng.below(6);
-        let each: Each<'_> = if round % 5 == 0 { &threads } else { &backwards };
         assert!(
-            agrees(&data, transform, scale, room, each),
+            agrees(&data, transform, scale, room),
             "round {round}: {}x{} {:?} restart {} 1/{scale} {transform:?} room {room}",
             shape.width,
             shape.height,
@@ -385,10 +357,9 @@ fn spoilt_images_of_every_shape() {
         spoil(&mut rng, &mut data, start);
         let scale = [1u8, 2, 4, 8][round % 4];
         let room = 1 + rng.below(5);
-        let each: Each<'_> = if round % 16 == 0 { &threads } else { &backwards };
         read += usize::from(decode(&data, None, scale, &limits()).is_ok());
         assert!(
-            agrees(&data, None, scale, room, each),
+            agrees(&data, None, scale, room),
             "round {round}: {}x{} {:?} restart {} 1/{scale} room {room}",
             shape.width,
             shape.height,
@@ -411,7 +382,7 @@ fn spoilt_files() {
         let scale = [1u8, 2, 4, 8][round % 4];
         let transform = [None, Some(true), Some(false)][round / 4 % 3];
         let room = 1 + rng.below(4);
-        assert!(agrees(&data, transform, scale, room, &backwards), "round {round} 1/{scale} {transform:?} room {room}");
+        assert!(agrees(&data, transform, scale, room), "round {round} 1/{scale} {transform:?} room {room}");
     }
 }
 
@@ -434,29 +405,12 @@ fn a_large_image_as_it_is_shared_out_for_real() {
             }
             for scale in [1u8, 2, 8] {
                 let plain = decode(&data, None, scale, &limits());
-                let shared = decode_abreast(&data, None, scale, &limits(), 3, &threads);
+                let shared = decode_abreast(3, &data, None, scale, &limits());
                 assert!(plain.is_ok());
                 assert!(same(&plain, &shared), "{width}x{height} 1/{scale} spoilt {spoilt}");
             }
         }
     }
-}
-
-#[test]
-fn nobody_to_share_with_is_no_sharing() {
-    let mut rng = Rng(0xBB67_AE85_84CA_A73B);
-    let shape = Shape { width: 1600, height: 1200, samp: vec![(2, 2), (1, 1), (1, 1)], restart: 0, adobe: None };
-    let (data, _) = image(&mut rng, &shape);
-    let calls = AtomicUsize::new(0);
-    let counting = |total: usize, f: &(dyn Fn(usize) + Sync)| {
-        calls.fetch_add(1, Ordering::Relaxed);
-        backwards(total, f);
-    };
-    let plain = decode(&data, None, 1, &limits());
-    assert!(same(&plain, &decode_abreast(&data, None, 1, &limits(), 1, &counting)));
-    assert_eq!(calls.load(Ordering::Relaxed), 0);
-    assert!(same(&plain, &decode_abreast(&data, None, 1, &limits(), 4, &counting)));
-    assert!(calls.load(Ordering::Relaxed) > 0);
 }
 
 #[test]
@@ -468,7 +422,7 @@ fn a_file_of_many_scans_is_given_up_when_its_time_is_over() {
         let by = |until| Limits { until, ..limits() };
         let late = by(Some(Instant::now()));
         assert_eq!(decode(&data, None, 1, &late).err(), Some(Error::LimitExceeded("time")), "{name}");
-        assert_eq!(decode_abreast(&data, None, 1, &late, 3, &threads).err(), Some(Error::LimitExceeded("time")), "{name}");
+        assert_eq!(decode_abreast(3, &data, None, 1, &late).err(), Some(Error::LimitExceeded("time")), "{name}");
         let soon = by(Some(Instant::now() + Duration::from_secs(3600)));
         let plain = decode(&data, None, 1, &limits());
         assert!(plain.is_ok() && same(&plain, &decode(&data, None, 1, &soon)), "{name}");

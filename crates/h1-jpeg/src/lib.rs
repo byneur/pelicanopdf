@@ -6,11 +6,11 @@
 //! and progressive Huffman (SOF2) JPEG images per ITU-T T.81, JFIF 1.02, Adobe TN 5116,
 //! and PDF `/DCTDecode` color transform rules.
 
-mod abreast;
 mod entropy;
 mod huffman;
 mod idct;
 mod marker;
+mod spread;
 mod upsample;
 
 #[cfg(test)]
@@ -19,12 +19,11 @@ mod tests;
 use std::fmt;
 use std::time::Instant;
 
-pub use crate::abreast::Each;
-use crate::abreast::{Plan, decode_sequential_abreast};
 use crate::entropy::{
     CoeffPlane, decode_progressive_scan, decode_sequential_scan_into_planes,
-    decode_sequential_streaming,
+    decode_sequential_streaming, resolve_sequential_tables,
 };
+use crate::spread::Share;
 use crate::huffman::HuffmanTable;
 use crate::idct::idct_block;
 use crate::marker::{
@@ -286,30 +285,13 @@ pub fn decode(
     scale_denom: u8,
     limits: &Limits,
 ) -> Result<Decoded, Error> {
-    decode_with(data, color_transform, scale_denom, limits, None)
+    decode_with(data, color_transform, scale_denom, limits, Share { threads: 1, runs_of: None })
 }
 
-/// [`decode`], with what does not have to be done in order shared out among `width` threads by
-/// `each`, which calls a function with every number below another and returns when all the calls
-/// have. The pixels are those of [`decode`], and so is what is refused.
-pub fn decode_abreast(
-    data: &[u8],
-    color_transform: Option<bool>,
-    scale_denom: u8,
-    limits: &Limits,
-    width: usize,
-    each: Each<'_>,
-) -> Result<Decoded, Error> {
-    decode_with(data, color_transform, scale_denom, limits, Some(Share { width, each, room: None }))
-}
-
-/// Whom the work is shared out among.
-#[derive(Clone, Copy)]
-struct Share<'a> {
-    width: usize,
-    each: Each<'a>,
-    /// MCU rows to keep at a time whatever the image is like: the tests ask for it.
-    room: Option<usize>,
+/// [`decode`] with up to `threads` threads, if the image is large enough. The pixels are the same, and
+/// so is what is refused.
+pub fn decode_abreast(threads: usize, data: &[u8], color_transform: Option<bool>, scale_denom: u8, limits: &Limits) -> Result<Decoded, Error> {
+    decode_with(data, color_transform, scale_denom, limits, Share { threads, runs_of: None })
 }
 
 fn decode_with(
@@ -317,7 +299,7 @@ fn decode_with(
     color_transform: Option<bool>,
     scale_denom: u8,
     limits: &Limits,
-    share: Option<Share<'_>>,
+    share: Share,
 ) -> Result<Decoded, Error> {
     if !matches!(scale_denom, 1 | 2 | 4 | 8) {
         return Err(Error::InvalidParameter(
@@ -494,36 +476,18 @@ fn decode_with(
             (max_mcu_rows, 0, max_out_bytes)
         };
 
-        // The same pixels with the work shared out, when there is someone to share it with, enough
-        // of it, and room for what is kept meanwhile.
-        if let Some(share) = share
-            && frame.height > 0
-            && let Some(plan) = Plan::new(&frame, &first_scan, &layout, max_mcu_rows, share.width, share.room)
-            && let Some(kept) = plan.bytes()
-            && initial_out_bytes.checked_add(kept).is_some_and(|all| all <= limits.max_alloc_bytes)
-        {
-            let mut output = vec![0u8; initial_out_bytes];
-            decode_sequential_abreast(
-                data,
-                pos,
-                &frame,
-                &first_scan,
-                &dc_tables,
-                &ac_tables,
-                &qtables,
-                restart_interval,
-                &layout,
-                max_mcu_rows,
-                &plan,
-                share.each,
-                &mut output,
-            )?;
-            return Ok(Decoded {
-                width: layout.out_width as u32,
-                height: frame.height.div_ceil(u32::from(scale_denom)),
-                components: nc as u8,
-                data: output,
-            });
+        if frame.height > 0 && share.threads > 1 {
+            let tables = resolve_sequential_tables(&frame, &first_scan, &dc_tables, &ac_tables, &qtables)?;
+            if let Some(data) =
+                spread::sequential(share, data, pos, &frame, &first_scan, &tables, restart_interval, &layout, max_mcu_rows, initial_out_bytes)
+            {
+                return Ok(Decoded {
+                    width: layout.out_width as u32,
+                    height: frame.height.div_ceil(u32::from(scale_denom)),
+                    components: nc as u8,
+                    data,
+                });
+            }
         }
 
         let mut output = Vec::with_capacity(initial_out_bytes);
@@ -835,17 +799,9 @@ fn decode_with(
         comp_qts.push(*qt);
     }
 
-    // Dequantize + IDCT MCU-row by MCU-row directly into strip buffers -> RowEmitter -> output.
-    let mut strips: Vec<Vec<u8>> = layout
-        .comps
-        .iter()
-        .map(|cl| vec![MID_GRAY; cl.strip_stride * cl.comp_mcu_h])
-        .collect();
-    let mut output = Vec::with_capacity(out_bytes);
-    let mut emitter = RowEmitter::new(layout.clone());
-    let mut deq_coeffs = [0i16; 64];
-
-    for my in 0..mcu_rows {
+    // Dequantize + IDCT of one MCU row directly into strip buffers -> RowEmitter -> output.
+    let fill = |my: usize, strips: &mut [Vec<u8>]| {
+        let mut deq_coeffs = [0i16; 64];
         for ci in 0..nc {
             let comp = frame.components[ci];
             let cl = layout.comps[ci];
@@ -894,6 +850,20 @@ fn decode_with(
                 }
             }
         }
+    };
+    if let Some(data) = spread::finish(share, &frame, &layout, mcu_rows, out_bytes, fill) {
+        return Ok(Decoded { width: layout.out_width as u32, height: out_h as u32, components: nc as u8, data });
+    }
+
+    let mut strips: Vec<Vec<u8>> = layout
+        .comps
+        .iter()
+        .map(|cl| vec![MID_GRAY; cl.strip_stride * cl.comp_mcu_h])
+        .collect();
+    let mut output = Vec::with_capacity(out_bytes);
+    let mut emitter = RowEmitter::new(layout.clone());
+    for my in 0..mcu_rows {
+        fill(my, &mut strips);
         emitter.push_mcu_row(&strips, &mut output);
     }
     emitter.finish(&mut output);

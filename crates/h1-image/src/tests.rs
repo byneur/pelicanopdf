@@ -1336,6 +1336,9 @@ fn rows_drawn_as_they_are_asked_for() {
     let mut rng = Rng(0x0715);
     let fill = [0.2, 0.4, 0.9];
     let same = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+    // The rows are added up in single precision: a few parts in a million of what the whole gives,
+    // and the same whoever asks for them, and with whatever others.
+    let near = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 2e-6);
     let mut kept = 0;
     for case in 0..120 {
         let (iw, ih) = (1 + rng.below(12), 1 + rng.below(12));
@@ -1358,10 +1361,13 @@ fn rows_drawn_as_they_are_asked_for() {
         kept += 1;
         assert_eq!(rows.size(), (w, h), "{what}");
         assert!(iw * ih * nc < w * h * 16, "{what}");
+        let mut all = vec![7.0f32; h * w * 4];
+        rows.draw(0..h, &mut all);
+        assert!(near(&all, &whole.data), "{what}");
         let draw = |a: usize, b: usize| {
             let mut out = vec![7.0f32; (b - a) * w * 4];
             rows.draw(a..b, &mut out);
-            assert!(same(&out, &whole.data[a * w * 4..b * w * 4]), "{what}: rows {a}..{b}");
+            assert!(same(&out, &all[a * w * 4..b * w * 4]), "{what}: rows {a}..{b}");
         };
         draw(0, h);
         for y in (0..h).rev() {

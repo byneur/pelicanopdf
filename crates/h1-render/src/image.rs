@@ -365,6 +365,16 @@ impl Shader for Through {
 /// Most images decoded, and most forms looked into for them, before the page is run; and how deep.
 const MOST_AHEAD: usize = 64;
 const DEEP_AHEAD: u32 = 6;
+/// Most bytes of content of the forms looked into: they stay in memory from then on.
+const MOST_LOOKED: usize = 4 << 20;
+
+/// What is known so far when looking for images: the forms looked into, the images found, and the bytes
+/// of content that can still be looked into.
+struct Look {
+    seen: Vec<usize>,
+    found: Vec<Arc<Image>>,
+    left: usize,
+}
 
 /// The names that `content` gives right before the operator `op`, each once.
 fn names_before(content: &[u8], op: &[u8]) -> Vec<Name> {
@@ -425,48 +435,47 @@ impl Interp<'_> {
     /// The images that running `content` is likely to draw, with those of the forms, patterns and soft
     /// masks it names. It need not be exact: one that is missed is decoded when its turn comes.
     pub(super) fn images_in(&mut self, content: &[u8]) -> Vec<Arc<Image>> {
-        let mut seen = Vec::new();
-        let mut found = Vec::new();
-        self.look_for_images(content, 0, &mut seen, &mut found);
-        found
+        let mut look = Look { seen: Vec::new(), found: Vec::new(), left: MOST_LOOKED };
+        self.look_for_images(content, 0, &mut look);
+        look.found
     }
 
-    fn look_for_images(&mut self, content: &[u8], depth: u32, seen: &mut Vec<usize>, found: &mut Vec<Arc<Image>>) {
-        let mut forms: Vec<Arc<Form>> = Vec::new();
+    fn look_for_images(&mut self, content: &[u8], depth: u32, look: &mut Look) {
         for (op, cat) in [(&b"Do"[..], Cat::XObject), (b"gs", Cat::ExtGState), (b"scn", Cat::Pattern)] {
             let Some(names) = self.res.as_ref().and_then(|r| self.doc.key_dict(r, cat.key())) else { continue };
             for name in names_before(content, op).iter().filter(|n| names.contains(n.as_bytes())) {
-                match self.lookup(cat, name) {
-                    Res::Image(s) if s.dict.get(b"OC").is_none() => {
-                        if let Some(i) = self.image(&s)
-                            && !found.iter().any(|f| Arc::ptr_eq(f, &i))
-                        {
-                            found.push(i);
-                        }
-                    }
-                    Res::Form(f) if f.oc.is_none() => forms.push(f),
-                    Res::ExtG(g) => forms.extend(g.smask.iter().flatten().map(|m| m.form.clone())),
-                    Res::Pattern(p) => {
-                        if let Pattern::Tiling(t) = &*p {
-                            forms.push(t.form.clone());
-                        }
-                    }
-                    _ => {}
-                }
-                if found.len() >= MOST_AHEAD {
+                if look.found.len() >= MOST_AHEAD || look.left == 0 {
                     return;
                 }
+                let forms: Vec<Arc<Form>> = match self.lookup(cat, name) {
+                    Res::Image(s) if s.dict.get(b"OC").is_none() => {
+                        if let Some(i) = self.image(&s)
+                            && !look.found.iter().any(|f| Arc::ptr_eq(f, &i))
+                        {
+                            look.found.push(i);
+                        }
+                        continue;
+                    }
+                    Res::Form(f) if f.oc.is_none() => vec![f],
+                    Res::ExtG(g) => g.smask.iter().flatten().map(|m| m.form.clone()).collect(),
+                    Res::Pattern(p) => match &*p {
+                        Pattern::Tiling(t) => vec![t.form.clone()],
+                        _ => continue,
+                    },
+                    _ => continue,
+                };
+                for f in forms {
+                    if depth >= DEEP_AHEAD || look.seen.len() >= MOST_AHEAD || look.seen.contains(&f.key) {
+                        continue;
+                    }
+                    look.seen.push(f.key);
+                    look.left = look.left.saturating_sub(f.content.len());
+                    let res = f.resources.clone().or_else(|| self.res.clone());
+                    let outer = std::mem::replace(&mut self.res, res);
+                    self.look_for_images(&f.content, depth + 1, look);
+                    self.res = outer;
+                }
             }
-        }
-        for f in forms {
-            if depth >= DEEP_AHEAD || seen.len() >= MOST_AHEAD || seen.contains(&f.key) {
-                continue;
-            }
-            seen.push(f.key);
-            let res = f.resources.clone().or_else(|| self.res.clone());
-            let outer = std::mem::replace(&mut self.res, res);
-            self.look_for_images(&f.content, depth + 1, seen, found);
-            self.res = outer;
         }
     }
 

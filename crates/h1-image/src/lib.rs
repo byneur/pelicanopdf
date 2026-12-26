@@ -4,6 +4,7 @@
 //! weighted by its opacity and by the area that falls inside the pixel. Images whose samples do not fit in
 //! memory are decompressed, filtered and added up in pieces, by several threads, and never held whole.
 
+mod columns;
 mod convert;
 mod paint;
 mod reduce;
@@ -52,6 +53,31 @@ pub struct Pixmap {
     pub data: Vec<f32>,
 }
 
+impl Rows {
+    /// [`Rows::draw`] when every row of samples is there. `false` if it has to go the long way.
+    fn add_up(&self, rows: Range<usize>, out: &mut [f32]) -> bool {
+        let (g, base) = (&*self.grid, &*self.samples);
+        let n = 4 * self.size().0;
+        if n == 0 || g.y.hi > base.rows() || base.rows() < base.height || out.len() != n * rows.len() {
+            return false;
+        }
+        let mut columns = columns::Columns::default();
+        for (k, j) in rows.clone().enumerate() {
+            let (done, row) = out.split_at_mut(k * n);
+            let row = &mut row[..n];
+            // Magnified, many rows in a run are made of the same samples.
+            let s = g.y.spans[j];
+            let same = k > 0 && s.n == 1 && g.y.spans[j - 1] == s && g.y.cov[j - 1] == g.y.cov[j];
+            if same {
+                row.copy_from_slice(&done[(k - 1) * n..]);
+            } else if !columns.row(base, g, j, row) {
+                row.fill(0.0);
+            }
+        }
+        true
+    }
+}
+
 /// What [`Image::render_straight`] gives: the pixels, or the image to make them from.
 pub enum Straight {
     Pixels(Pixmap),
@@ -92,6 +118,9 @@ impl Rows {
     /// not times the opacity.
     pub fn draw(&self, rows: Range<usize>, out: &mut [f32]) {
         let rows = rows.start.min(self.size().1)..rows.end.min(self.size().1);
+        if self.add_up(rows.clone(), out) {
+            return;
+        }
         let p = Painter::laid(&self.samples, self.grid.clone(), self.fill);
         let canvas = Canvas::part(&p, rows.start, out).straight(true);
         if !rows.is_empty() {

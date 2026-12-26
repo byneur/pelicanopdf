@@ -209,17 +209,7 @@ impl<'a> Interp<'a> {
         let _p = h1_core::prof!("read.ahead");
         let read: Vec<OnceLock<Arc<Font>>> = ids.iter().map(|_| OnceLock::new()).collect();
         let deadline = self.deadline;
-        let pool = h1_core::sys::pool();
-        // One larger than what a thread would get of them all would keep the others waiting: it is
-        // decoded before, by every thread, if its decoder can.
-        while let Some(&(l, n)) = layers.first()
-            && l.shares()
-            && n * pool.width() as u64 > layers.iter().map(|l| l.1).sum()
-        {
-            l.ahead(doc, deadline);
-            layers.remove(0);
-        }
-        pool.run(ids.len() + layers.len(), |i| match i.checked_sub(ids.len()) {
+        h1_core::sys::pool().run(ids.len() + layers.len(), |i| match i.checked_sub(ids.len()) {
             Some(i) => layers[i].0.ahead(doc, deadline),
             None => {
                 if let Some(d) = doc.resolve(&Object::Ref(ids[i])).as_dict() {

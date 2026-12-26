@@ -1502,6 +1502,9 @@ fn span_shader_normal(layer: &mut Layer, sc: &mut Scratch, y: i32, x0: i32, x1: 
         Span::Aa(v) => Some(v),
     };
     let dst = &mut layer.px[o..o + n * 4];
+    if cov.is_none() && put_opaque(dst, sh, y, x0, until, alpha) {
+        return;
+    }
     if sh.show(y, x0, n, until, &mut |src| h1_core::simd::over(dst, src, alpha, cov)) {
         return;
     }
@@ -1509,6 +1512,20 @@ fn span_shader_normal(layer: &mut Layer, sc: &mut Scratch, y: i32, x0: i32, x1: 
     sc.src.resize(n * 4, 0.0);
     sh.row(y, x0, &mut sc.src);
     h1_core::simd::over(dst, &sc.src, alpha, cov);
+}
+
+/// Puts `n` pixels of `sh` in the place of what `dst` has, if nothing is seen through them: straight or
+/// premultiplied, opaque colours are the same. What was there is not even read, which in a layer just
+/// made saves the system bringing each page of its memory twice.
+#[inline]
+fn put_opaque(dst: &mut [f32], sh: &dyn Shader, y: i32, x0: i32, until: i32, alpha: f32) -> bool {
+    let n = dst.len() / 4;
+    // Others may have to make all their pixels to tell.
+    if alpha < 1.0 || n < 8 || !sh.light() || !sh.hides(IRect { x0, y0: y, x1: x0 + n as i32, y1: y + 1 }) {
+        return false;
+    }
+    shade_row(sh, y, x0, until, dst);
+    true
 }
 
 /// Rows `ys` of a fill with a colour for each pixel, shared out among the threads, each row left
@@ -1547,6 +1564,9 @@ fn rows_abreast(layer: &mut Layer, lim: IRect, ys: std::ops::Range<i32>, cov: &C
                 let n = (cx1 - cx0) as usize;
                 let o = ((y - rect.y0) as usize * lw + (cx0 - rect.x0) as usize) * 4;
                 let dst = &mut px[o..o + n * 4];
+                if s.is_none() && put_opaque(dst, sh, y, cx0, b, alpha) {
+                    return;
+                }
                 if sh.show(y, cx0, n, b, &mut |src| h1_core::simd::over(dst, src, alpha, s)) {
                     return;
                 }
@@ -1903,21 +1923,6 @@ fn knockout_px(d: &mut [f32], ga: Option<&mut f32>, backdrop: Option<[f32; 4]>, 
 
 fn span_general(layer: &mut Layer, sc: &mut Scratch, y: i32, x0: i32, x1: i32, s: Span<'_>, p: &Paint<'_>) {
     let n = (x1 - x0) as usize;
-    // What nothing is seen through takes the place of what was there: straight or premultiplied,
-    // opaque colours are the same.
-    if let (Source::Shader(sh), Span::Solid) = (&p.src, &s)
-        && p.alpha >= 1.0
-        && p.blend == Blend::Normal
-        && p.smask.is_none()
-        && !layer.knockout
-        && layer.ga.is_none()
-        && n >= 8
-        && sh.hides(IRect { x0, y0: y, x1, y1: y + 1 })
-    {
-        let o = layer.offset(x0, y);
-        sh.row(y, x0, &mut layer.px[o..o + n * 4]);
-        return;
-    }
     // Shape (pure coverage) and opacity.
     sc.shape.clear();
     match s {
