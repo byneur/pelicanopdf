@@ -1281,6 +1281,12 @@ impl Canvas {
 
     /// The page as 8-bit RGB, each pixel the mean of `k × k` of the canvas, and what its tape has
     /// to tell.
+    /// What `f` makes of each pixel once all that was recorded is painted over `ground`; `None` if
+    /// the canvas does not record.
+    pub fn into_plane(mut self, ground: [f32; 4], f: impl Fn(&[f32; 4]) -> f32 + Sync) -> Option<Vec<f32>> {
+        Some(self.tape.take()?.finish_plane(ground, f))
+    }
+
     pub fn into_rgb8_of(mut self, k: usize) -> Painted {
         match self.tape.take() {
             Some(t) => t.finish_of(k),
