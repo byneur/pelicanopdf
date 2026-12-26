@@ -557,6 +557,15 @@ impl RowEmitter {
         }
     }
 
+    /// An emitter for an image whose first `mcu_rows` rows are somebody else's. What it makes of the
+    /// lines at the top of the next one, without what is above, is only right if that is the first.
+    pub fn starting_at(layout: ImageLayout, mcu_rows: usize) -> Self {
+        let mut e = Self::new(layout);
+        e.mcu_rows_seen = mcu_rows;
+        e.rows_emitted = mcu_rows * e.layout.mcu_out_h;
+        e
+    }
+
     pub fn rows_emitted(&self) -> usize {
         self.rows_emitted
     }

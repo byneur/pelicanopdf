@@ -1,9 +1,9 @@
 //! Text: the text state, the showing operators and Type 3 glyphs.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use h1_core::geom::{IRect, Matrix};
-use h1_core::object::{Dict, Name, Object};
+use h1_core::object::{Dict, Name, ObjRef, Object};
 use h1_core::path::Path;
 use h1_core::raster::FillRule;
 use h1_core::stroke::{dashes_many, stroke_into, stroke_parts};
@@ -122,7 +122,70 @@ pub(super) fn finite(v: f64) -> f64 {
     if v.is_finite() { v.clamp(-1e9, 1e9) } else { 0.0 }
 }
 
+/// Most fonts of one page read before it is run (see [`Interp::read_fonts`]).
+const MAX_AHEAD: usize = 64;
+
+/// The names that `content` gives right before a `Tf`, each once. It need not be exact: a name that is
+/// missed is looked up when its turn comes, and one too many is a font read for nothing.
+fn names_shown(content: &[u8]) -> Vec<Name> {
+    let space = |b: &u8| matches!(b, 0 | 9 | 10 | 12 | 13 | 32);
+    let mut names: Vec<Name> = Vec::new();
+    let mut at = 2;
+    while let Some(k) = content.get(at..).and_then(|rest| rest.windows(2).position(|w| w == b"Tf")) {
+        let op = at + k;
+        at = op + 2;
+        // Back over the size and the space on either side of it, to the name.
+        let before = &content[op.saturating_sub(192)..op];
+        let Some(end) = before.iter().rposition(|b| !space(b)) else { continue };
+        let Some(gap) = before[..=end].iter().rposition(space) else { continue };
+        let Some(end) = before[..gap].iter().rposition(|b| !space(b)) else { continue };
+        let Some(slash) = before[..=end].iter().rposition(|&b| b == b'/') else { continue };
+        let name = &before[slash + 1..=end];
+        // An escaped name can wait for the lexer.
+        if name.iter().any(|b| space(b) || *b == b'#') || names.iter().any(|n| n.as_bytes() == name) {
+            continue;
+        }
+        names.push(Name::new(name));
+        if names.len() == MAX_AHEAD {
+            break;
+        }
+    }
+    names
+}
+
 impl<'a> Interp<'a> {
+    /// Reads the fonts that `content` shows text with, all at once, for [`Interp::font`] to find them
+    /// read. One after another, as the content asks for them, they are most of the time that a page of
+    /// text with several embedded fonts takes the first time.
+    pub(crate) fn read_fonts(&mut self, content: &[u8]) {
+        let doc = self.doc;
+        let Some(fonts) = self.res.as_ref().and_then(|r| doc.key_dict(r, Cat::Font.key())) else { return };
+        if fonts.len() < 2 || self.sink.is_some() {
+            return;
+        }
+        let mut ids: Vec<ObjRef> = Vec::new();
+        for id in names_shown(content).iter().filter_map(|n| fonts.get(n.as_bytes())?.as_ref()) {
+            if !self.cache.fonts.contains_key(&id) && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        if ids.len() < 2 || self.cache.fonts.len() + ids.len() > MAX_FONTS {
+            return;
+        }
+        let _p = h1_core::prof!("fonts.ahead");
+        let read: Vec<OnceLock<Arc<Font>>> = ids.iter().map(|_| OnceLock::new()).collect();
+        h1_core::sys::pool().run(ids.len(), |i| {
+            if let Some(d) = doc.resolve(&Object::Ref(ids[i])).as_dict() {
+                let _ = read[i].set(Arc::new(Font::load(doc, d)));
+            }
+        });
+        for (id, f) in ids.into_iter().zip(read) {
+            if let Some(f) = f.into_inner() {
+                self.cache.fonts.insert(id, f);
+            }
+        }
+    }
+
     /// The font behind a resource entry, shared between pages when it is an indirect object.
     pub(super) fn font(&mut self, raw: &Object) -> Option<Arc<Font>> {
         let id = raw.as_ref();
@@ -132,7 +195,10 @@ impl<'a> Interp<'a> {
             }
         }
         let o = self.doc.resolve(raw);
-        let f = Arc::new(Font::load(self.doc, o.as_dict()?));
+        let f = {
+            let _p = h1_core::prof!("font.load");
+            Arc::new(Font::load(self.doc, o.as_dict()?))
+        };
         if let Some(sink) = &mut self.sink {
             sink.learn(self.doc, o.as_dict()?, &f);
         }

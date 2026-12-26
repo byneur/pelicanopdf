@@ -571,7 +571,7 @@ impl Layer {
         let info = h1_jpeg::info(&data).ok();
         let transform = self.codec_params.as_ref().and_then(|d| doc.key_int(d, b"ColorTransform")).map(|v| v != 0);
         let limits = h1_jpeg::Limits { max_pixels: believable(data.len()), max_alloc_bytes: MAX_BYTES };
-        let out = h1_jpeg::decode(&data, transform, 1 << level, &limits).ok()?;
+        let out = h1_jpeg::decode_with(h1_core::sys::abreast(), &data, transform, 1 << level, &limits).ok()?;
         let nc = out.components as usize;
         let mut bytes = out.data;
         let cs = self.space_for(nc, ColorSpace::device(if nc == 2 { 1 } else { nc }), &mut bytes)?;

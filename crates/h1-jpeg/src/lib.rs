@@ -10,13 +10,14 @@ mod entropy;
 mod huffman;
 mod idct;
 mod marker;
+mod spread;
 mod upsample;
 
 use std::fmt;
 
 use crate::entropy::{
     CoeffPlane, decode_progressive_scan, decode_sequential_scan_into_planes,
-    decode_sequential_streaming,
+    decode_sequential_streaming, resolve_sequential_tables,
 };
 use crate::huffman::HuffmanTable;
 use crate::idct::idct_block;
@@ -266,6 +267,17 @@ pub fn decode(
     scale_denom: u8,
     limits: &Limits,
 ) -> Result<Decoded, Error> {
+    decode_with(1, data, color_transform, scale_denom, limits)
+}
+
+/// [`decode`] with up to `threads` threads, if the image is large enough. The pixels are the same.
+pub fn decode_with(
+    threads: usize,
+    data: &[u8],
+    color_transform: Option<bool>,
+    scale_denom: u8,
+    limits: &Limits,
+) -> Result<Decoded, Error> {
     if !matches!(scale_denom, 1 | 2 | 4 | 8) {
         return Err(Error::InvalidParameter(
             "scale_denom must be 1, 2, 4, or 8",
@@ -440,6 +452,29 @@ pub fn decode(
             let max_out_bytes = limits.max_alloc_bytes - strip_bytes;
             (max_mcu_rows, 0, max_out_bytes)
         };
+
+        if frame.height > 0 && threads > 1 {
+            let tables = resolve_sequential_tables(&frame, &first_scan, &dc_tables, &ac_tables, &qtables)?;
+            if let Some(data) = spread::sequential(
+                threads,
+                data,
+                pos,
+                &frame,
+                &first_scan,
+                &tables,
+                restart_interval,
+                &layout,
+                max_mcu_rows,
+                initial_out_bytes,
+            ) {
+                return Ok(Decoded {
+                    width: layout.out_width as u32,
+                    height: frame.height.div_ceil(u32::from(scale_denom)),
+                    components: nc as u8,
+                    data,
+                });
+            }
+        }
 
         let mut output = Vec::with_capacity(initial_out_bytes);
 
@@ -748,17 +783,9 @@ pub fn decode(
         comp_qts.push(*qt);
     }
 
-    // Dequantize + IDCT MCU-row by MCU-row directly into strip buffers -> RowEmitter -> output.
-    let mut strips: Vec<Vec<u8>> = layout
-        .comps
-        .iter()
-        .map(|cl| vec![MID_GRAY; cl.strip_stride * cl.comp_mcu_h])
-        .collect();
-    let mut output = Vec::with_capacity(out_bytes);
-    let mut emitter = RowEmitter::new(layout.clone());
-    let mut deq_coeffs = [0i16; 64];
-
-    for my in 0..mcu_rows {
+    // Dequantize + IDCT of one MCU row directly into strip buffers -> RowEmitter -> output.
+    let fill = |my: usize, strips: &mut [Vec<u8>]| {
+        let mut deq_coeffs = [0i16; 64];
         for ci in 0..nc {
             let comp = frame.components[ci];
             let cl = layout.comps[ci];
@@ -807,6 +834,20 @@ pub fn decode(
                 }
             }
         }
+    };
+    if let Some(data) = spread::finish(threads, &frame, &layout, mcu_rows, out_bytes, fill) {
+        return Ok(Decoded { width: layout.out_width as u32, height: out_h as u32, components: nc as u8, data });
+    }
+
+    let mut strips: Vec<Vec<u8>> = layout
+        .comps
+        .iter()
+        .map(|cl| vec![MID_GRAY; cl.strip_stride * cl.comp_mcu_h])
+        .collect();
+    let mut output = Vec::with_capacity(out_bytes);
+    let mut emitter = RowEmitter::new(layout.clone());
+    for my in 0..mcu_rows {
+        fill(my, &mut strips);
         emitter.push_mcu_row(&strips, &mut output);
     }
     emitter.finish(&mut output);

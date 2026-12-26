@@ -204,6 +204,9 @@ impl Renderer {
                 it.feed_end(&mut feed);
             } else {
                 let _p = h1_core::prof!("page.run");
+                if threads > 1 {
+                    it.read_fonts(&content);
+                }
                 it.run(&content);
             }
             // A form may have been run out of order too.
