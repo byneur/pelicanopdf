@@ -2206,6 +2206,15 @@ fn knots(cx: &Ctx, ws: &mut Scratch, a: usize, b: usize, from: usize, ya: f64, y
         while q < end && ws.keys[q] & LOT == 0 {
             q += 1;
         }
+        // Lo que suman y restan sus cadenas. Donde ni restándolas todas se sale de la figura, da igual
+        // en qué orden vayan: no hay borde que buscar, y no se busca.
+        let up = ws.keys[p..q].iter().filter(|&&k| k & 1 != 0).count() as i32;
+        let down = (q - p) as i32 - up;
+        if !cx.even_odd && (wind > up || wind < -down) {
+            wind += down - up;
+            p = q;
+            continue;
+        }
         if q > p + 1 && tangled(&ws.keys[p..q], &ws.xt, &ws.xb, eps) {
             for (ta, tb) in [(ya, ym), (ym, yb)] {
                 let tm = 0.5 * (ta + tb);
