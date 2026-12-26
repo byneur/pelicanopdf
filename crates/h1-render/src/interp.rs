@@ -34,6 +34,8 @@ mod formtex;
 mod image;
 #[path = "lod.rs"]
 pub(crate) mod lod;
+#[path = "lone.rs"]
+mod lone;
 #[path = "text.rs"]
 mod text;
 pub(crate) use exec::{WHOLE_MOST, heavy};
@@ -42,6 +44,8 @@ use formtex::FormTex;
 pub use text::{Run, Shown, TextSink, TextState};
 use text::TextObject;
 
+/// Pixels from which a soft mask is painted in bands.
+const MASK_TAPED: i64 = 1 << 15;
 /// Nesting of forms, patterns, masks and glyph procedures.
 pub const MAX_DEPTH: usize = 72;
 /// Saved graphics states; `q` beyond this is counted but not stored.
@@ -1581,6 +1585,16 @@ impl<'a> Interp<'a> {
                 if region.is_empty() {
                     return;
                 }
+                let mut cov = cov;
+                if let Pattern::Tiling(t) = &*pat
+                    && alpha == 1.0
+                    && blend == Blend::Normal
+                {
+                    match self.paint_cell(t, cov, region) {
+                        Some(c) => cov = c,
+                        None => return,
+                    }
+                }
                 if let Some(sh) = self.pattern_shader(&pat, rgb, region) {
                     let p = Paint { src: Source::Shader(&sh), alpha, blend, smask: mask.as_ref() };
                     self.t.canvas.fill_mask(cov, &self.t.gs.clip, &p);
@@ -1780,6 +1794,7 @@ impl<'a> Interp<'a> {
     }
 
     fn render_mask(&mut self, ms: &MaskState) -> Option<Arc<SoftMask>> {
+        let _p = h1_core::prof!("mask.render");
         let spec = &ms.spec;
         let lum = |c: [f32; 3]| 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2];
         let transfer = |v: f32| -> f32 {
@@ -1801,17 +1816,6 @@ impl<'a> Interp<'a> {
         if rect.is_empty() {
             return Some(Arc::new(SoftMask { rect: IRect::EMPTY, data: Vec::new(), outside }));
         }
-        let mut canvas = Canvas::transparent(rect);
-        if spec.luminosity {
-            let b = spec.backdrop;
-            for p in canvas.layers[0].px.chunks_exact_mut(4) {
-                p.copy_from_slice(&[b[0], b[1], b[2], 1.0]);
-            }
-        }
-        let gs = GState::new(ms.ctm, Clip::rect(rect), &self.gray);
-        let form = spec.form.clone();
-        let canvas = self.aside(canvas, gs, false, |me| me.do_form(&form, true));
-        let px = &canvas.layers[0].px;
         // The transfer function is sampled once.
         let table: Option<Vec<f32>> = spec.transfer.as_ref().map(|_| (0..=255).map(|i| transfer(i as f32 / 255.0)).collect());
         let apply = |v: f32| -> f32 {
@@ -1824,10 +1828,42 @@ impl<'a> Interp<'a> {
                 }
             }
         };
-        let data: Vec<f32> = if spec.luminosity {
-            px.chunks_exact(4).map(|p| apply(lum([p[0], p[1], p[2]]).clamp(0.0, 1.0))).collect()
+        let luminosity = spec.luminosity;
+        let value = |p: &[f32; 4]| apply((if luminosity { lum([p[0], p[1], p[2]]) } else { p[3] }).clamp(0.0, 1.0));
+        let ground = if luminosity { [spec.backdrop[0], spec.backdrop[1], spec.backdrop[2], 1.0] } else { [0.0; 4] };
+        let form = spec.form.clone();
+        // One thing painted in a group of its own, over what is there: the group is of no use.
+        let alone = self.lone(&form).is_some();
+        // And if it is large it is painted as the page is, by every core. From its own corner: whole
+        // pixels away, everything falls on them as it did.
+        let taped = alone && !h1_core::sys::shared_out() && rect.width() as i64 * rect.height() as i64 >= MASK_TAPED;
+        let (canvas, clip, ctm) = if taped {
+            let (w, h) = (rect.width(), rect.height());
+            (Canvas::recording(w, h), IRect::new(0, 0, w, h), ms.ctm.then(&Matrix::translate(-rect.x0 as f64, -rect.y0 as f64)))
         } else {
-            px.chunks_exact(4).map(|p| apply(p[3].clamp(0.0, 1.0))).collect()
+            let mut canvas = Canvas::transparent(rect);
+            if luminosity {
+                canvas.layers[0].px.as_chunks_mut::<4>().0.fill(ground);
+            }
+            (canvas, rect, ms.ctm)
+        };
+        let gs = GState::new(ctm, Clip::rect(clip), &self.gray);
+        let canvas = self.aside(canvas, gs, false, |me| {
+            if !alone {
+                return me.do_form(&form, true);
+            }
+            me.t.gs.ctm = form.matrix.then(&me.t.gs.ctm);
+            if me.t.gs.ctm.is_finite() {
+                me.clip_user_rect(&form.bbox);
+                if !me.reach().is_empty() {
+                    me.run_form(&form);
+                }
+            }
+        });
+        let data: Vec<f32> = if taped {
+            canvas.into_plane(ground, value)?
+        } else {
+            canvas.layers[0].px.as_chunks::<4>().0.iter().map(value).collect()
         };
         Some(Arc::new(SoftMask { rect, data, outside }))
     }
@@ -1842,6 +1878,7 @@ impl<'a> Interp<'a> {
     }
 
     fn tiling_shader(&mut self, t: &Tiling, rgb: [f32; 3], region: IRect) -> Option<Arc<dyn Shader>> {
+        let _p = h1_core::prof!("tiling");
         let form = &t.form;
         if self.depth >= MAX_DEPTH || self.active.contains(&form.key) || (form.content.is_empty() && form.heavy.is_none()) {
             return None;

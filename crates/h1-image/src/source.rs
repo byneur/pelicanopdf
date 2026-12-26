@@ -512,6 +512,7 @@ impl Layer {
     }
 
     pub fn decode<'d>(&self, doc: &'d Document, level: u8, deadline: Option<Instant>) -> Option<Samples<'d>> {
+        let _p = h1_core::prof!("image.decode");
         match self.codec {
             Codec::Raw => self.decode_raw(doc, deadline),
             Codec::Dct => self.decode_dct(doc, level, deadline),
@@ -751,8 +752,28 @@ impl Layer {
         self.coded_samples(out.data, out.width, out.height, extent, conv, None, 0)
     }
 
-    /// Whether samples of this packing are kept in memory, for the tests.
-    #[cfg(test)]
+    /// Decodes it, for later calls to find it done.
+    pub fn ahead(&self, doc: &Document, deadline: Option<Instant>) {
+        self.samples(doc, 1.0, deadline);
+    }
+
+    /// Its pixels, if it can be decoded before anyone says at which size it is wanted, and is kept.
+    pub fn eager(&self, doc: &Document) -> Option<u64> {
+        let pixels = self.width as u64 * self.height as u64;
+        let most = match self.codec {
+            Codec::Raw => KEEP_PLAIN as u64 / 8,
+            Codec::Jpx => 1 << 20,
+            _ => 1 << 24,
+        };
+        (pixels <= most && !self.is_cached() && self.level_for(doc, 1.0) == 0).then_some(pixels)
+    }
+
+    /// Whether its decoder shares the work out among threads.
+    pub fn shares(&self) -> bool {
+        matches!(self.codec, Codec::Dct)
+    }
+
+    /// Whether its samples are kept in memory.
     pub fn is_cached(&self) -> bool {
         matches!(*lock(&self.cache), Cache::Full(_))
     }

@@ -18,7 +18,8 @@ use h1_core::object::{Dict, ObjRef, Object, Stream, StreamData};
 use h1_core::sys::pool;
 use paint::{Alpha, Canvas, Painter};
 use reduce::Grid;
-use source::{Access, Body, Layer, Role, Samples, expired};
+pub use source::Layer;
+use source::{Access, Body, Role, Samples, expired};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -144,6 +145,13 @@ impl Image {
             base,
             mask,
         })
+    }
+
+    /// What there is to decode of it, the samples and those of its mask, that can be done ahead; with
+    /// the pixels of each.
+    pub fn eager(&self, doc: &Document) -> impl Iterator<Item = (&Layer, u64)> {
+        let layers = [Some(&self.base), self.mask.as_ref().map(|m| &m.layer)];
+        layers.into_iter().flatten().filter_map(|l| Some((l, l.eager(doc)?)))
     }
 
     /// An inline image. `dict` has the keys and names as written, short or long; `data` is what lies

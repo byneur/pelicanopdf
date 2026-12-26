@@ -1,14 +1,15 @@
 //! Text: the text state, the showing operators and Type 3 glyphs.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use h1_core::geom::{IRect, Matrix};
 use h1_core::later::Later;
-use h1_core::object::{Dict, Name, Object};
+use h1_core::object::{Dict, Name, ObjRef, Object};
 use h1_core::path::Path;
 use h1_core::raster::FillRule;
 use h1_core::stroke::{dashes_many, stroke_into, stroke_parts};
 use h1_font::{Font, Glyph, NO_GLYPH, PIECE};
+use h1_image::Layer;
 
 use super::{Cat, Interp, Res, Together, args, lod, num};
 use crate::canvas::{Clip, Mask};
@@ -139,7 +140,100 @@ pub(super) fn finite(v: f64) -> f64 {
     if v.is_finite() { v.clamp(-1e9, 1e9) } else { 0.0 }
 }
 
+/// Most fonts of one page read before it is run (see [`Interp::read_ahead`]).
+const MAX_AHEAD: usize = 64;
+/// Most pixels of images decoded with them.
+const MAX_AHEAD_PIXELS: u64 = 1 << 25;
+
+/// The names that `content` gives right before a `Tf` and its size, each once. It need not be exact: a name that is
+/// missed is looked up when its turn comes, and one too many is a font read for nothing.
+fn names_shown(content: &[u8]) -> Vec<Name> {
+    let space = |b: &u8| matches!(b, 0 | 9 | 10 | 12 | 13 | 32);
+    let mut names: Vec<Name> = Vec::new();
+    let mut at = 2;
+    while let Some(k) = content.get(at..).and_then(|rest| rest.windows(2).position(|w| w == b"Tf")) {
+        let op = at + k;
+        at = op + 2;
+        // Back over the size and the space on either side of it, to the name.
+        let before = &content[op.saturating_sub(192)..op];
+        let Some(end) = before.iter().rposition(|b| !space(b)) else { continue };
+        let Some(gap) = before[..=end].iter().rposition(space) else { continue };
+        let Some(end) = before[..gap].iter().rposition(|b| !space(b)) else { continue };
+        let Some(slash) = before[..=end].iter().rposition(|&b| b == b'/') else { continue };
+        let name = &before[slash + 1..=end];
+        // An escaped name can wait for the lexer.
+        if name.iter().any(|b| space(b) || *b == b'#') || names.iter().any(|n| n.as_bytes() == name) {
+            continue;
+        }
+        names.push(Name::new(name));
+        if names.len() == MAX_AHEAD {
+            break;
+        }
+    }
+    names
+}
+
 impl<'a> Interp<'a> {
+    /// Reads the fonts that `content` shows text with and decodes the images it draws, all at once, for
+    /// whoever asks for them later to find them ready. One after another, as the content asks for them,
+    /// they are most of the time that many pages take the first time.
+    pub(crate) fn read_ahead(&mut self, content: &[u8]) {
+        if self.sink.is_some() {
+            return;
+        }
+        let doc = self.doc;
+        let mut ids: Vec<ObjRef> = Vec::new();
+        if let Some(fonts) = self.res.as_ref().and_then(|r| doc.key_dict(r, Cat::Font.key())) {
+            for id in names_shown(content).iter().filter_map(|n| fonts.get(n.as_bytes())?.as_ref()) {
+                if !self.cache.fonts.contains_key(&id) && !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            if self.cache.fonts.len() + ids.len() > MAX_FONTS {
+                ids.clear();
+            }
+        }
+        let images = self.images_in(content);
+        let mut left = MAX_AHEAD_PIXELS;
+        let mut layers: Vec<(&Layer, u64)> = images.iter().flat_map(|i| i.eager(doc)).collect();
+        layers.retain(|l| {
+            let fits = l.1 <= left;
+            left -= if fits { l.1 } else { 0 };
+            fits
+        });
+        if ids.len() + layers.len() < 2 {
+            return;
+        }
+        // The largest first, for none of them to be left for the end.
+        layers.sort_by_key(|l| std::cmp::Reverse(l.1));
+        let _p = h1_core::prof!("read.ahead");
+        let read: Vec<OnceLock<Arc<Font>>> = ids.iter().map(|_| OnceLock::new()).collect();
+        let deadline = self.deadline;
+        let pool = h1_core::sys::pool();
+        // One larger than what a thread would get of them all would keep the others waiting: it is
+        // decoded before, by every thread, if its decoder can.
+        while let Some(&(l, n)) = layers.first()
+            && l.shares()
+            && n * pool.width() as u64 > layers.iter().map(|l| l.1).sum()
+        {
+            l.ahead(doc, deadline);
+            layers.remove(0);
+        }
+        pool.run(ids.len() + layers.len(), |i| match i.checked_sub(ids.len()) {
+            Some(i) => layers[i].0.ahead(doc, deadline),
+            None => {
+                if let Some(d) = doc.resolve(&Object::Ref(ids[i])).as_dict() {
+                    let _ = read[i].set(Arc::new(Font::load(doc, d)));
+                }
+            }
+        });
+        for (id, f) in ids.into_iter().zip(read) {
+            if let Some(f) = f.into_inner() {
+                self.cache.fonts.insert(id, f);
+            }
+        }
+    }
+
     /// The font behind a resource entry, shared between pages when it is an indirect object.
     pub(super) fn font(&mut self, raw: &Object) -> Option<Arc<Font>> {
         let id = raw.as_ref();
@@ -149,7 +243,10 @@ impl<'a> Interp<'a> {
             }
         }
         let o = self.doc.resolve(raw);
-        let f = Arc::new(Font::load(self.doc, o.as_dict()?));
+        let f = {
+            let _p = h1_core::prof!("font.load");
+            Arc::new(Font::load(self.doc, o.as_dict()?))
+        };
         if let Some(sink) = &mut self.sink {
             sink.learn(self.doc, o.as_dict()?, &f);
         }

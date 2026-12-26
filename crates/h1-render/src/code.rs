@@ -477,7 +477,7 @@ impl Code {
     }
 
     fn push_bytes(&mut self, s: &[u8], kind: u64) {
-        if s.len() < 1 << 16 && self.bytes.len() < 1 << 32 {
+        if s.len() < 1 << 16 && (self.bytes.len() as u64) < 1 << 32 {
             let v = REF | kind << 48 | (s.len() as u64) << 32 | self.bytes.len() as u64;
             self.bytes.extend_from_slice(s);
             self.vals.push(v);
@@ -612,7 +612,7 @@ impl<'a> Reader<'a> {
             self.code.ops.reserve(2 * starts.len() + 2);
             // What is copied of the strings, and what is written past them.
             self.code.bytes.reserve(end - block + 64);
-            let quickly = if self.code.bytes.capacity() < 1 << 32 { starts.partition_point(|&s| (s as usize) < far) } else { 0 };
+            let quickly = if (self.code.bytes.capacity() as u64) < 1 << 32 { starts.partition_point(|&s| (s as usize) < far) } else { 0 };
             let mut i = 0;
             while i < starts.len() {
                 if (starts[i] as usize) < self.p {
@@ -1061,7 +1061,7 @@ fn array(code: &mut Code, d: &[u8], p: &mut usize) -> bool {
                 while e < n && !matches!(d[e], b')' | b'\\' | b'(' | b'\r') {
                     e += 1;
                 }
-                if e >= n || d[e] != b')' || e - s >= 1 << 16 || code.bytes.len() >= 1 << 32 {
+                if e >= n || d[e] != b')' || e - s >= 1 << 16 || code.bytes.len() as u64 >= 1 << 32 {
                     break false;
                 }
                 code.items.push(REF | KIND_STR << 48 | ((e - s) as u64) << 32 | code.bytes.len() as u64);
@@ -1085,7 +1085,7 @@ fn array(code: &mut Code, d: &[u8], p: &mut usize) -> bool {
         }
     };
     let len = code.items.len() - items_at;
-    if !ok || len >= 1 << 16 || items_at >= 1 << 32 {
+    if !ok || len >= 1 << 16 || items_at as u64 >= 1 << 32 {
         code.items.truncate(items_at);
         code.bytes.truncate(bytes_at);
         return false;

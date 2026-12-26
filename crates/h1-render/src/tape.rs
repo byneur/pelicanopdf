@@ -227,6 +227,8 @@ pub struct Tape {
     shared: usize,
     /// The band canvases watch for edges that meet (see `canvas::Probe`).
     watch: bool,
+    /// What the canvases have on them to begin with, if anything.
+    ground: Option<[f32; 4]>,
     /// How many met, in the bands painted so far that are not kept.
     met: AtomicU64,
     /// What it takes to paint all that was recorded, by a rough count: about a nanosecond each.
@@ -388,6 +390,7 @@ impl Tape {
             fresh: Vec::new(),
             shared: 0,
             watch: false,
+            ground: None,
             met: AtomicU64::new(0),
             work: 0,
             until: None,
@@ -1897,6 +1900,7 @@ impl Tape {
                     let r = self.band_rect(i);
                     let mut c = Canvas::new(0, 0);
                     c.reset(r);
+                    self.lay_ground(&mut c);
                     if self.watch {
                         c.watch();
                     }
@@ -1943,6 +1947,53 @@ impl Tape {
         self.holding = 0;
         self.fresh.clear();
         self.shared = 0;
+    }
+
+    /// Gives a canvas just reset what there is before anything is painted.
+    fn lay_ground(&self, c: &mut Canvas) {
+        if let Some(g) = self.ground {
+            c.layers[0].px.as_chunks_mut::<4>().0.fill(g);
+        }
+    }
+
+    /// Paints everything over `ground`, premultiplied, and returns what `f` makes of each pixel.
+    pub fn finish_plane(mut self, ground: [f32; 4], f: impl Fn(&[f32; 4]) -> f32 + Sync) -> Vec<f32> {
+        self.ground = Some(ground);
+        self.settle();
+        if !self.kept.is_empty() {
+            self.play();
+        }
+        let wide = self.w as usize;
+        let mut out = vec![0.0f32; wide * self.h as usize];
+        if out.is_empty() {
+            return out;
+        }
+        let shared = SharedMut::new(&mut out[..]);
+        let me = &self;
+        pool().run(self.bins.len(), |i| {
+            let r = me.band_rect(i);
+            // SAFETY: the bands are disjoint row ranges of the output.
+            let dst = unsafe { &mut shared.get()[r.y0 as usize * wide..r.y1 as usize * wide] };
+            let put = |c: &Canvas, dst: &mut [f32]| {
+                for (o, p) in dst.iter_mut().zip(c.layers[0].px.as_chunks::<4>().0) {
+                    *o = f(p);
+                }
+            };
+            if !me.kept.is_empty() {
+                put(&me.kept[i], dst);
+            } else if me.bins[i].is_empty() {
+                dst.fill(f(&ground));
+            } else {
+                WORK.with(|w| {
+                    let w = &mut *w.borrow_mut();
+                    w.canvas.reset(r);
+                    me.lay_ground(&mut w.canvas);
+                    me.replay(i, &mut w.canvas, &mut w.ws, &mut w.raster, &mut w.clip, &mut w.seams);
+                    put(&w.canvas, dst);
+                });
+            }
+        });
+        out
     }
 
     /// Paints everything and returns the page as 8-bit RGB.
