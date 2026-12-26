@@ -101,8 +101,36 @@ struct Show {
     reach: f64,
     /// Outlines to stroke, in user space.
     outline_path: Path,
-    /// The rasteriser holds glyphs to fill.
-    filling: bool,
+    /// Glyphs to fill, with the matrix that takes them to the device and the pixels they may touch.
+    letters: Vec<(Arc<Path>, Matrix, IRect)>,
+}
+
+/// Letters from which a piece of a line of text is long enough. A row of pixels across a few letters
+/// meets few outlines, and is painted from left to right in one go; across a whole line it meets
+/// hundreds, that start and end at as many heights, each of which has to be looked at apart.
+const PIECE: usize = 6;
+
+/// Where to cut a line of text in pieces that have no pixel in common, so that painting one after
+/// another is painting them together: the end of each piece.
+fn pieces(letters: &[(Arc<Path>, Matrix, IRect)]) -> Vec<usize> {
+    let mut ends = Vec::new();
+    // The pixels of the pieces already cut, and of the one that goes on.
+    let (mut done, mut now) = (IRect::EMPTY, IRect::EMPTY);
+    let mut from = 0;
+    for (i, (_, _, b)) in letters.iter().enumerate() {
+        if i - from >= PIECE && b.intersect(&now).is_empty() {
+            ends.push(i);
+            done = done.union(&now);
+            (now, from) = (IRect::EMPTY, i);
+        }
+        if !b.intersect(&done).is_empty() {
+            // The text comes back over itself.
+            return vec![letters.len()];
+        }
+        now = now.union(b);
+    }
+    ends.push(letters.len());
+    ends
 }
 
 /// A piece of what a text operator shows: a string, or a shift of the text position in thousandths.
@@ -428,7 +456,7 @@ impl<'a> Interp<'a> {
         } else {
             0.0
         };
-        Some(Show { ts, font, vertical, type3, lim, limf: lim.to_rect(), visible, fill, stroke, clip, ctm, reach, outline_path: Path::new(), filling: false })
+        Some(Show { ts, font, vertical, type3, lim, limf: lim.to_rect(), visible, fill, stroke, clip, ctm, reach, outline_path: Path::new(), letters: Vec::new() })
     }
 
     /// Text whose em is smaller than a pixel is laid as the ink of its glyphs: shows `bits` that
@@ -600,7 +628,24 @@ impl<'a> Interp<'a> {
 
     fn show_end(&mut self, cx: Show) {
         let stroke = !cx.outline_path.is_empty();
-        let fill = if cx.filling { Some(self.letters()) } else { None };
+        let mut fill = None;
+        if !cx.letters.is_empty() {
+            // Letters that are also stroked go with their stroke, and a pattern is made for all at once.
+            let whole = stroke || self.t.gs.fill.pattern.is_some();
+            let ends = if whole { vec![cx.letters.len()] } else { pieces(&cx.letters) };
+            let mut from = 0;
+            for end in ends {
+                if let Some(piece) = fill.take() {
+                    self.paint(piece, false, 1.0);
+                }
+                self.raster.begin(cx.lim);
+                for (outline, dev, _) in &cx.letters[from..end] {
+                    outline.fill_into(dev, &mut self.raster);
+                }
+                fill = Some(self.letters());
+                from = end;
+            }
+        }
         // Letters filled and stroked are one object too, like a path.
         let how = if fill.is_some() && stroke { self.together(&cx.ctm) } else { Together::Apart };
         let both = if how == Together::Group { self.begin_both(self.inked(&cx.outline_path, &cx.ctm, cx.lim)) } else { None };
@@ -677,11 +722,7 @@ impl<'a> Interp<'a> {
                         }
                         if b.intersects(&cx.limf) {
                             if fill {
-                                if !cx.filling {
-                                    self.raster.begin(cx.lim);
-                                    cx.filling = true;
-                                }
-                                outline.fill_into(&dev, &mut self.raster);
+                                cx.letters.push((outline.clone(), dev, IRect::covering(&b)));
                             }
                             if clip {
                                 self.text.clip.append(&outline, &dev);
