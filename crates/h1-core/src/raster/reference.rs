@@ -435,7 +435,7 @@ fn rows_cov(cx: &Ctx, ws: &mut Scratch, y0: i32, y1: i32) -> Cov {
         let dense = na > FEW_STRIPS && ws.events.len() > MAX_HEIGHTS;
         // How often a band whose chains cross may be halved.
         let levels = if na <= 64 {
-            3
+            4
         } else if na <= 4096 {
             2
         } else if na <= 65536 {

@@ -18,6 +18,16 @@ El primer commit es su código tal cual; lo nuestro es todo lo que viene despué
 - **Remuestreo en dos pasadas**, primero por columnas y luego a lo largo, sin reservar memoria en cada fila.
 - **Lo opaco se copia.** Si nada se ve a través de la imagen, no hay nada que mezclar.
 
+En la 0.2.0:
+
+- **Las líneas de texto se pintan por trozos** que no comparten píxeles. Una fila que cruza una línea entera
+  se topa con cientos de contornos; la que cruza unas pocas letras se resuelve de una pasada.
+- **Los JPEG se reparten entre hilos**: uno lee los datos comprimidos y los demás hacen el resto, por tramos de filas.
+- **El color CMYK se calcula según hace falta**, punto a punto de la tabla, y no la tabla entera de entrada.
+- **Las fuentes de una página se leen a la vez**, antes de empezar a dibujarla.
+- **Un intérprete de instrucciones TrueType**, escrito desde la especificación, para las fuentes chinas de trazos
+  sueltos (DFKai, MingLiU y parecidas), que sin él salen con las letras a medias.
+
 ## Usarlo
 
 ```sh

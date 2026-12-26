@@ -133,7 +133,8 @@ pub(super) fn bands(cx: &Ctx, ws: &mut Scratch, y: f64) {
             band(cx, ws, ya, yb, 0, true);
         }
     } else {
-        // How often a band whose chains cross may be halved.
+        // How often a band whose chains cross may be halved. Against fine sampling, the fourth time
+        // leaves from a third to a sixth of the error on average.
         let levels = match ws.strips.len() {
             0..=64 => 4,
             65..=4096 => 2,
