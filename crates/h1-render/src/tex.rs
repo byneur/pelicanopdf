@@ -10,7 +10,7 @@ use crate::canvas::Shader;
 
 /// The least alpha taken for opaque: sums of parts that make a whole fall short of it by their
 /// rounding, and no further.
-const OPAQUE: f32 = 1.0 - 1e-5;
+pub(crate) const OPAQUE: f32 = 1.0 - 1e-5;
 
 /// A premultiplied RGBA texture stored as a summed-area table, so the mean
 /// over any axis-aligned box costs the same whatever its size. That is what

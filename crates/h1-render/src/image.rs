@@ -1,18 +1,19 @@
 //! Images. The samples come from h1-image already averaged over the pixels they cover; here they are
 //! placed on the page: upright ones pixel by pixel, the rest through a texture.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use h1_core::geom::{IRect, Matrix, Rect};
 use h1_core::object::{Dict, Name, Object, Stream};
 use h1_core::path::Path;
 use h1_core::raster::FillRule;
+use h1_core::sys::{SharedMut, pool};
 use h1_image::{Image, Lazy};
 
 use super::{Cat, Form, Interp, Pattern, Res};
 use crate::canvas::{Paint, Shader, Source};
 use crate::content::ContentLexer;
-use crate::tex::{LayerShader, Tex};
+use crate::tex::{LayerShader, OPAQUE, Tex};
 
 /// Images remembered between uses.
 const MAX_IMAGES: usize = 4096;
@@ -77,6 +78,71 @@ impl Shader for LazyShader {
                 out.copy_from_slice(&px[from * 4..to * 4]);
             }
         });
+    }
+}
+
+/// All the rows of an image.
+fn all_rows(rows: &Lazy) -> Vec<f32> {
+    let (w, h) = rows.size();
+    let mut px = vec![0.0f32; w * h * 4];
+    let out = SharedMut::new(&mut px[..]);
+    let bands = h.min(4 * pool().threads());
+    pool().run(bands, |b| {
+        for j in b * h / bands..(b + 1) * h / bands {
+            // SAFETY: no two bands have a row in common.
+            let row = unsafe { &mut out.get()[j * w * 4..(j + 1) * w * 4] };
+            rows.row(j, |px| row.copy_from_slice(px));
+        }
+    });
+    px
+}
+
+/// An image on its side: the rows of the page are its columns.
+struct Sideways {
+    rect: IRect,
+    /// The pixels by rows of the image: as many in each as `rect` has rows.
+    px: Vec<f32>,
+    /// Whether they come times their opacity.
+    premul: bool,
+    /// Whether columns, and rows, of the page run backwards.
+    mirror: [bool; 2],
+    /// Nothing is seen through any of them.
+    opaque: OnceLock<bool>,
+}
+
+impl Shader for Sideways {
+    fn holds(&self, note: &mut dyn FnMut(usize, usize)) {
+        note(self.px.as_ptr() as usize, std::mem::size_of_val(&self.px[..]));
+    }
+
+    fn hides(&self, r: IRect) -> bool {
+        !r.is_empty() && r.intersect(&self.rect) == r && *self.opaque.get_or_init(|| self.px.as_chunks::<4>().0.iter().all(|p| p[3] >= OPAQUE))
+    }
+
+    fn row(&self, y: i32, x0: i32, out: &mut [f32]) {
+        let r = &self.rect;
+        out.fill(0.0);
+        let (a, b) = (x0.max(r.x0), (x0 + (out.len() / 4) as i32).min(r.x1));
+        if y < r.y0 || y >= r.y1 || a >= b {
+            return;
+        }
+        let (w, h) = (r.width() as usize, r.height() as usize);
+        let at = (y - r.y0) as usize;
+        let at = if self.mirror[1] { h - 1 - at } else { at };
+        let px = self.px.as_chunks::<4>().0;
+        let from = (a - r.x0) as usize;
+        for (k, o) in out.as_chunks_mut::<4>().0[(a - x0) as usize..(b - x0) as usize].iter_mut().enumerate() {
+            let line = if self.mirror[0] { w - 1 - from - k } else { from + k };
+            let p = px[line * h + at];
+            *o = if !self.premul {
+                p
+            } else if p[3] > 1e-6 {
+                let k = 1.0 / p[3];
+                [(p[0] * k).min(1.0), (p[1] * k).min(1.0), (p[2] * k).min(1.0), p[3].min(1.0)]
+            } else {
+                [0.0; 4]
+            };
+        }
     }
 }
 
@@ -487,22 +553,27 @@ impl Interp<'_> {
         {
             return Some(Arc::new(LazyShader { rect: region, rows, mirror: [kx < 0.0, ky < 0.0] }));
         }
-        let pm = img.render(self.doc, src, pw, ph, fill, self.deadline)?;
-        let (w, h, pw, ph) = (w as usize, h as usize, pw as usize, ph as usize);
-        let mut data = pm.data;
-        if turned || kx < 0.0 || ky < 0.0 {
-            let mut out = vec![0.0f32; w * h * 4];
-            for y in 0..h {
-                let sy = if ky < 0.0 { h - 1 - y } else { y };
-                for x in 0..w {
-                    let sx = if kx < 0.0 { w - 1 - x } else { x };
-                    let from = if turned { (sx * pw + sy) * 4 } else { (sy * pw + sx) * 4 };
-                    out[(y * w + x) * 4..][..4].copy_from_slice(&data[from..from + 4]);
-                }
-            }
-            data = out;
+        if turned {
+            // Its pixels as the image has them, for whoever paints to pick from.
+            let (px, premul) = match img.lazy(self.doc, src, pw, ph, fill, self.deadline) {
+                Some(rows) => (all_rows(&rows), false),
+                None => (img.render(self.doc, src, pw, ph, fill, self.deadline)?.data, true),
+            };
+            return Some(Arc::new(Sideways { rect: region, px, premul, mirror: [kx < 0.0, ky < 0.0], opaque: OnceLock::new() }));
         }
-        let _ = ph;
+        let (w, h) = (w as usize, h as usize);
+        let mut data = img.render(self.doc, src, pw, ph, fill, self.deadline)?.data;
+        if ky < 0.0 {
+            let (top, end) = data.split_at_mut(h / 2 * w * 4);
+            for (a, b) in top.chunks_exact_mut(w * 4).zip(end.chunks_exact_mut(w * 4).rev()) {
+                a.swap_with_slice(b);
+            }
+        }
+        if kx < 0.0 {
+            for row in data.chunks_exact_mut(w * 4) {
+                row.as_chunks_mut::<4>().0.reverse();
+            }
+        }
         Some(Arc::new(LayerShader::from_premul(region, data)))
     }
 
