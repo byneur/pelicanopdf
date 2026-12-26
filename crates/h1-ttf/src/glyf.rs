@@ -1,6 +1,7 @@
 //! `loca` and `glyf` table parsing and unhinted quadratic outline extraction.
 
 use crate::OutlineSink;
+use crate::program::{Fitter, Zone};
 use crate::reader::{Cursor, f2dot14_to_f64, read_i16, read_u16, read_u32};
 
 const MAX_COMPOSITE_DEPTH: usize = 32;
@@ -22,6 +23,8 @@ const WE_HAVE_A_SCALE: u16 = 0x0008;
 const MORE_COMPONENTS: u16 = 0x0020;
 const WE_HAVE_AN_X_AND_Y_SCALE: u16 = 0x0040;
 const WE_HAVE_A_TWO_BY_TWO: u16 = 0x0080;
+const WE_HAVE_INSTRUCTIONS: u16 = 0x0100;
+const USE_MY_METRICS: u16 = 0x0200;
 const SCALED_COMPONENT_OFFSET: u16 = 0x0800;
 const UNSCALED_COMPONENT_OFFSET: u16 = 0x1000;
 
@@ -230,6 +233,42 @@ struct Point {
 struct GlyphBuilder {
     points: Vec<Point>,
     contour_ends: Vec<usize>,
+    /// Phantom points, when programs run: the origin and the advance across, and the same down.
+    phantom: [[f64; 2]; 4],
+}
+
+/// What it takes to run the programs of the glyphs.
+pub(crate) struct Fit<'a> {
+    pub fitter: &'a Fitter,
+    /// The advance width and the left side bearing of a glyph.
+    pub metrics: &'a dyn Fn(u16) -> (u16, i16),
+}
+
+impl Fit<'_> {
+    /// Phantom points of a glyph as it is stored.
+    fn phantom(&self, slice: &[u8], glyph: u16) -> [[f64; 2]; 4] {
+        let (advance, bearing) = (self.metrics)(glyph);
+        let at = |o| f64::from(read_i16(slice, o).unwrap_or(0));
+        let x = at(2) - f64::from(bearing);
+        [[x, 0.0], [x + f64::from(advance), 0.0], [0.0, at(8)], [0.0, at(4)]]
+    }
+
+    /// Runs `code` over the points of a glyph. If it goes wrong they stay where they were.
+    fn run(&self, code: &[u8], g: &mut GlyphBuilder) {
+        let n = g.points.len();
+        let fixed = |v: f64| (v * 64.0).round() as i32;
+        let org = g.points.iter().map(|p| [fixed(p.x), fixed(p.y)]).chain(g.phantom.iter().map(|p| p.map(fixed))).collect();
+        let on = g.points.iter().map(|p| p.on_curve).chain([true; 4]).collect();
+        let Ok(zone) = self.fitter.fit(code, Zone::new(org, on, g.contour_ends.clone())) else { return };
+        let back = |v: [i32; 2]| v.map(|c| f64::from(c) / 64.0);
+        for ((p, at), on) in g.points.iter_mut().zip(&zone.cur).zip(&zone.on) {
+            [p.x, p.y] = back(*at);
+            p.on_curve = *on;
+        }
+        for (p, at) in g.phantom.iter_mut().zip(&zone.cur[n..]) {
+            *p = back(*at);
+        }
+    }
 }
 
 struct OutlineBudget {
@@ -245,6 +284,7 @@ pub(crate) fn outline(
     fmt: LocaFormat,
     num_glyphs: u16,
     glyph: u16,
+    fit: Option<&Fit>,
     sink: &mut dyn OutlineSink,
 ) -> bool {
     let mut builder = GlyphBuilder::default();
@@ -253,16 +293,25 @@ pub(crate) fn outline(
         points_left: MAX_TOTAL_POINTS,
         visited: Vec::with_capacity(8),
     };
-    collect_glyph(glyf, loca, fmt, num_glyphs, glyph, &mut builder, &mut budget);
+    collect_glyph(glyf, loca, fmt, num_glyphs, glyph, fit, &mut builder, &mut budget);
+    if let (Some(fit), Some(slice)) = (fit, glyph_slice(glyf, loca, fmt, num_glyphs, glyph)) {
+        // Programs may move the origin.
+        let by = builder.phantom[0][0] - fit.phantom(slice, glyph)[0][0];
+        if by != 0.0 {
+            builder.points.iter_mut().for_each(|p| p.x -= by);
+        }
+    }
     emit_outline(&builder, sink)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_glyph(
     glyf: &[u8],
     loca: &[u8],
     fmt: LocaFormat,
     num_glyphs: u16,
     glyph: u16,
+    fit: Option<&Fit>,
     out: &mut GlyphBuilder,
     budget: &mut OutlineBudget,
 ) {
@@ -280,10 +329,18 @@ fn collect_glyph(
     }
 
     budget.visited.push(glyph);
+    if let Some(fit) = fit {
+        out.phantom = fit.phantom(slice, glyph);
+    }
     if num_contours > 0 {
         decode_simple_glyph(slice, num_contours as usize, out, budget);
+        if let Some(fit) = fit {
+            let at = 12 + num_contours as usize * 2;
+            let len = usize::from(read_u16(slice, at - 2).unwrap_or(0));
+            fit.run(slice.get(at..at + len).unwrap_or(&[]), out);
+        }
     } else {
-        decode_composite_glyph(glyf, loca, fmt, num_glyphs, slice, out, budget);
+        decode_composite_glyph(glyf, loca, fmt, num_glyphs, slice, fit, out, budget);
     }
     budget.visited.pop();
 }
@@ -423,12 +480,14 @@ fn decode_simple_glyph(
     out.points.truncate(base_pt + kept);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_composite_glyph(
     glyf: &[u8],
     loca: &[u8],
     fmt: LocaFormat,
     num_glyphs: u16,
     slice: &[u8],
+    fit: Option<&Fit>,
     out: &mut GlyphBuilder,
     budget: &mut OutlineBudget,
 ) {
@@ -491,7 +550,10 @@ fn decode_composite_glyph(
         // Collect the component into its own local builder so nested point-matching
         // indices are resolved relative to that component's own point stream.
         let mut child = GlyphBuilder::default();
-        collect_glyph(glyf, loca, fmt, num_glyphs, comp_gid, &mut child, budget);
+        collect_glyph(glyf, loca, fmt, num_glyphs, comp_gid, fit, &mut child, budget);
+        if (flags & USE_MY_METRICS) != 0 {
+            out.phantom = child.phantom;
+        }
 
         if !child.points.is_empty() {
             // Apply linear 2x2 transform: [x', y'] = [a*x + c*y, b*x + d*y].
@@ -535,6 +597,11 @@ fn decode_composite_glyph(
         }
 
         if (flags & MORE_COMPONENTS) == 0 {
+            if let (Some(fit), true) = (fit, (flags & WE_HAVE_INSTRUCTIONS) != 0) {
+                let len = usize::from(cursor.read_u16().unwrap_or(0));
+                let at = slice.len() - cursor.remaining();
+                fit.run(slice.get(at..at + len).unwrap_or(&[]), out);
+            }
             break;
         }
     }

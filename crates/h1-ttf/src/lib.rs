@@ -13,12 +13,15 @@
 mod cmap;
 mod glyf;
 mod post;
+mod program;
 mod reader;
 
 use std::fmt;
 
+pub use program::Fitter;
+
 use cmap::CmapCache;
-use glyf::LocaFormat;
+use glyf::{Fit, LocaFormat};
 use post::PostIndex;
 use reader::{read_i16, read_tag, read_u16, read_u32};
 
@@ -321,17 +324,33 @@ impl<'a> Font<'a> {
     /// Returns `Ok(false)` for an empty or out-of-range glyph, `Ok(true)` when contours were
     /// emitted, or `Err(Error::NoGlyfTable)` when the font has no `glyf`/`loca` tables.
     pub fn outline(&self, glyph: u16, sink: &mut dyn OutlineSink) -> Result<bool, Error> {
+        self.outline_with(None, glyph, sink)
+    }
+
+    /// The outline of `glyph` with its strokes where its program puts them, if there is a [`Fitter`].
+    pub fn outline_with(&self, fitter: Option<&Fitter>, glyph: u16, sink: &mut dyn OutlineSink) -> Result<bool, Error> {
         let (Some(glyf), Some(loca)) = (self.glyf, self.loca) else {
             return Err(Error::NoGlyfTable);
         };
-        Ok(glyf::outline(
-            glyf,
-            loca,
-            self.loca_format,
-            self.num_glyphs,
-            glyph,
-            sink,
-        ))
+        let metrics = |g| (self.advance_width(g), self.left_side_bearing(g));
+        let fit = fitter.map(|fitter| Fit { fitter, metrics: &metrics });
+        Ok(glyf::outline(glyf, loca, self.loca_format, self.num_glyphs, glyph, fit.as_ref(), sink))
+    }
+
+    /// Whether the font says it is of a family whose glyphs are loose strokes that only make letters
+    /// once their programs have run.
+    pub fn is_loose(&self) -> bool {
+        // The names are in one byte for each letter or in two, of which the first is zero.
+        self.table(b"name").is_some_and(|t| {
+            let t: Vec<u8> = t.iter().take(1 << 16).copied().filter(|b| *b != 0).collect();
+            is_loose_name(&t)
+        })
+    }
+
+    /// Runs the font and preparation programs, for [`Font::outline_with`]. `None` if they fail.
+    pub fn fitter(&self) -> Option<Fitter> {
+        let t = |tag| self.table(tag).unwrap_or(&[]);
+        Fitter::new(t(b"fpgm"), t(b"prep"), t(b"cvt "), t(b"maxp"), self.units_per_em)
     }
 
     /// Horizontal advance width from `hmtx`, applying the "last advance repeats" rule.
@@ -458,6 +477,12 @@ impl<'a> Font<'a> {
     pub fn descender(&self) -> i16 {
         self.descender
     }
+}
+
+/// Whether a name has in it that of a family of fonts made of loose strokes.
+pub fn is_loose_name(name: &[u8]) -> bool {
+    const FAMILIES: [&[u8]; 9] = [b"DFKai", b"DFGirl", b"DFGothic", b"DFGyoSho", b"DFHei", b"DFMing", b"DFSong", b"HuaTian", b"MingLi"];
+    FAMILIES.iter().any(|f| name.windows(f.len()).any(|w| w == *f))
 }
 
 fn resolve_face_offset(data: &[u8], index: u32) -> Result<usize, Error> {

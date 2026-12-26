@@ -76,6 +76,9 @@ pub struct Program {
     pub sfnt: Option<Sfnt>,
     pub outlines: Outlines,
     by_unicode: OnceLock<HashMap<u32, u32>>,
+    /// The PDF names a font whose strokes are put in place by its programs.
+    loose: bool,
+    fitter: OnceLock<Option<h1_ttf::Fitter>>,
 }
 
 impl Program {
@@ -102,8 +105,19 @@ impl Program {
     }
 
     fn new(sfnt: Option<Sfnt>, outlines: Outlines) -> Option<Program> {
-        let p = Program { sfnt, outlines, by_unicode: OnceLock::new() };
+        let p = Program { sfnt, outlines, by_unicode: OnceLock::new(), loose: false, fitter: OnceLock::new() };
         (p.num_glyphs() > 0).then_some(p)
+    }
+
+    /// Takes the name the PDF gives the font, for those that do not carry their own.
+    pub fn named(mut self, name: &[u8]) -> Program {
+        self.loose = h1_ttf::is_loose_name(name);
+        self
+    }
+
+    /// What runs the programs of the glyphs, in the few fonts that cannot be drawn without them.
+    fn fitter(&self, f: &h1_ttf::Font) -> Option<&h1_ttf::Fitter> {
+        self.fitter.get_or_init(|| if self.loose || f.is_loose() { f.fitter() } else { None }).as_ref()
     }
 
     pub fn from_sfnt(data: Bytes, index: u32) -> Option<Program> {
@@ -275,7 +289,7 @@ impl Program {
         match &self.outlines {
             Outlines::Glyf => {
                 let g = u16::try_from(glyph).ok()?;
-                self.sfnt.as_ref()?.with(|f| f.outline(g, &mut sink).is_ok_and(|drawn| drawn)).filter(|drawn| *drawn)?;
+                self.sfnt.as_ref()?.with(|f| f.outline_with(self.fitter(f), g, &mut sink).is_ok_and(|drawn| drawn)).filter(|drawn| *drawn)?;
             }
             Outlines::Cff(c) => {
                 c.outline(glyph, &mut sink).ok()?;

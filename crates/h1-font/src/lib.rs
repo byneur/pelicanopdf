@@ -285,7 +285,11 @@ fn embedded_program(doc: &Document, descriptor: &Dict) -> Option<Program> {
         let Object::Stream(s) = doc.resolve_key(descriptor, key) else { return None };
         let length = |k: &[u8]| doc.key_int(&s.dict, k).and_then(|n| usize::try_from(n).ok());
         let data = stream::bytes(doc, &s, MAX_PROGRAM);
-        Program::load(data, *hint, length(b"Length1"), length(b"Length2"))
+        let name = match doc.resolve_key(descriptor, b"FontName") {
+            Object::Name(n) => n.as_bytes().to_vec(),
+            _ => Vec::new(),
+        };
+        Some(Program::load(data, *hint, length(b"Length1"), length(b"Length2"))?.named(&name))
     })
 }
 
