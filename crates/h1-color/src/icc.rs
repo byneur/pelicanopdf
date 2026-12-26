@@ -125,7 +125,11 @@ impl Profile {
         match (n, space) {
             (3, b"RGB ") if pcs == b"XYZ " => {
                 let (r, g, b) = (xyz(d, b"rXYZ")?, xyz(d, b"gXYZ")?, xyz(d, b"bXYZ")?);
-                let tone = [curve(d, b"rTRC")?, curve(d, b"gTRC")?, curve(d, b"bTRC")?];
+                let red = curve(d, b"rTRC")?;
+                // Casi siempre es la misma curva las tres veces.
+                let like_red = |name| if tag(d, name) == tag(d, b"rTRC") { Some(red.clone()) } else { curve(d, name) };
+                let (green, blue) = (like_red(b"gTRC")?, like_red(b"bTRC")?);
+                let tone = [red, green, blue];
                 Some(Profile::Rgb { tone, primaries: [r[0], r[1], r[2], g[0], g[1], g[2], b[0], b[1], b[2]] })
             }
             (1, b"GRAY") => {

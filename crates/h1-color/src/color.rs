@@ -1,7 +1,7 @@
 //! Colour spaces and their conversion to the device's RGB.
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use h1_core::doc::Document;
 use h1_core::object::{Dict, Object};
@@ -277,6 +277,33 @@ impl Bytes {
 fn srgb_table() -> &'static [f32] {
     static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
     TABLE.get_or_init(|| (0..=icc::SAMPLES).map(|i| srgb_gamma(i as f64 / icc::SAMPLES as f64) as f32).collect())
+}
+
+/// Perfiles que se recuerdan, y los bytes del mayor.
+const PROFILES: usize = 8;
+const PROFILE_BYTES: usize = 1 << 16;
+
+/// Un perfil ya leído: sus componentes, sus bytes y el espacio que dio.
+type Read = (usize, Vec<u8>, Option<Arc<ColorSpace>>);
+
+/// [`icc_space`], que cuesta, una vez por perfil: un documento suele nombrar el mismo en cada imagen.
+fn icc_known(data: &[u8], n: usize) -> Option<Arc<ColorSpace>> {
+    static KNOWN: Mutex<Vec<Read>> = Mutex::new(Vec::new());
+    let known = || KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if data.len() > PROFILE_BYTES {
+        return icc_space(data, n).map(Arc::new);
+    }
+    if let Some((.., cs)) = known().iter().find(|(m, d, _)| *m == n && d == data) {
+        return cs.clone();
+    }
+    // Sin el cerrojo: quien llegue mientras tanto hará lo mismo y le saldrá lo mismo.
+    let cs = icc_space(data, n).map(Arc::new);
+    let mut known = known();
+    if known.len() >= PROFILES {
+        known.remove(0);
+    }
+    known.push((n, data.to_vec(), cs.clone()));
+    cs
 }
 
 /// The space of an ICC profile of `n` components, when it is one of primaries and tone curves.
@@ -570,9 +597,9 @@ impl ColorSpace {
                 let s = s.as_stream()?;
                 let n = doc.key_int(&s.dict, b"N").unwrap_or(0);
                 if (n == 1 || n == 3)
-                    && let Some(cs) = icc_space(&doc.stream_bytes(s), n as usize)
+                    && let Some(cs) = icc_known(&doc.stream_bytes(s), n as usize)
                 {
-                    return Some(Arc::new(cs));
+                    return Some(cs);
                 }
                 if let Some(alt) = s.dict.get(b"Alternate") {
                     if let Some(cs) = ColorSpace::load_depth(doc, alt, res, depth + 1) {
@@ -730,6 +757,23 @@ mod tests {
         for c in v {
             assert!((c * 255.0 - 145.0).abs() < 1.5, "{c}");
         }
+    }
+
+    #[test]
+    fn un_perfil_recordado_da_lo_mismo_que_leerlo() {
+        use crate::icc::tests::{SRGB, gamma_tag, rgb_profile};
+        // Más de los que caben, dos veces, y los mismos bytes con otro número de componentes.
+        for _ in 0..2 {
+            for g in 0..PROFILES + 3 {
+                let data = rgb_profile(SRGB, gamma_tag(1.0 + g as f64 * 0.15));
+                let (a, b) = (icc_known(&data, 3).expect("a profile"), icc_space(&data, 3).expect("a profile"));
+                for c in [[0.1, 0.5, 0.9], [0.0, 0.3, 1.0]] {
+                    assert_eq!(a.to_rgb(&c), b.to_rgb(&c));
+                }
+                assert!(icc_known(&data, 1).is_none());
+            }
+        }
+        assert!(icc_known(b"nada", 3).is_none() && icc_known(b"nada", 3).is_none());
     }
 
     #[test]
