@@ -80,9 +80,64 @@ impl Shader for LazyShader {
     }
 }
 
+/// The texels of a turned image: premultiplied, as they are, or summed for boxes that take many.
+enum Texels {
+    Plain { px: Vec<f32>, w: usize, h: usize },
+    Sums(Tex),
+}
+
+/// Half a box, in texels, up to which its texels are added up one by one.
+const SMALL_BOX: f64 = 4.0;
+
+impl Texels {
+    fn size(&self) -> (f64, f64) {
+        match self {
+            Texels::Plain { w, h, .. } => (*w as f64, *h as f64),
+            Texels::Sums(t) => (t.w as f64, t.h as f64),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Texels::Plain { px, .. } => std::mem::size_of_val(&px[..]),
+            Texels::Sums(t) => t.bytes(),
+        }
+    }
+
+    /// Mean premultiplied colour of a box, not empty, that lies within the texture.
+    #[inline]
+    fn mean(&self, u: (f64, f64), v: (f64, f64)) -> [f32; 4] {
+        let (px, w, h) = match self {
+            Texels::Plain { px, w, h } => (px.as_chunks::<4>().0, *w, *h),
+            Texels::Sums(t) => return t.mean(u.0, v.0, u.1, v.1),
+        };
+        // From the first texel, how much of each: what is left of a texel after its near side, less
+        // what lies beyond the far side of the box.
+        let (i0, j0) = ((u.0 as usize).min(w - 1), (v.0 as usize).min(h - 1));
+        let (i1, j1) = ((u.1.ceil() as usize).clamp(i0 + 1, w), (v.1.ceil() as usize).clamp(j0 + 1, h));
+        let part = |k: usize, s: (f64, f64)| (((k + 1) as f64).min(s.1) - (k as f64).max(s.0)) as f32;
+        let mut sum = [0.0f32; 4];
+        for j in j0..j1 {
+            let mut line = [0.0f32; 4];
+            for (i, p) in (i0..).zip(&px[j * w + i0..j * w + i1]) {
+                let k = part(i, u);
+                for c in 0..4 {
+                    line[c] += k * p[c];
+                }
+            }
+            let k = part(j, v);
+            for c in 0..4 {
+                sum[c] += k * line[c];
+            }
+        }
+        let k = (1.0 / ((u.1 - u.0) * (v.1 - v.0))) as f32;
+        sum.map(|s| (s * k).max(0.0))
+    }
+}
+
 /// A texture seen through an affine map; boxes are cut to the texture, so its border does not fade.
 struct TexView {
-    tex: Tex,
+    tex: Texels,
     /// Device space to texel space.
     inv: Matrix,
     hu: f64,
@@ -90,7 +145,8 @@ struct TexView {
 }
 
 impl TexView {
-    fn new(tex: Tex, inv: Matrix) -> TexView {
+    /// Of `w` × `h` premultiplied texels.
+    fn new(px: Vec<f32>, w: usize, h: usize, inv: Matrix) -> TexView {
         // A pixel becomes a parallelogram; a box of its area and proportions stands in for it.
         let mut hu = 0.5 * (inv.a.abs() + inv.c.abs());
         let mut hv = 0.5 * (inv.b.abs() + inv.d.abs());
@@ -101,6 +157,8 @@ impl TexView {
             hu *= s;
             hv *= s;
         }
+        let small = hu <= SMALL_BOX && hv <= SMALL_BOX && w > 0 && h > 0;
+        let tex = if small { Texels::Plain { px, w, h } } else { Texels::Sums(Tex::new(&px, w, h, false)) };
         TexView { tex, inv, hu: hu.max(1e-3), hv: hv.max(1e-3) }
     }
 }
@@ -122,7 +180,7 @@ impl Shader for TexView {
 
     fn row(&self, y: i32, x0: i32, out: &mut [f32]) {
         let m = &self.inv;
-        let (w, h) = (self.tex.w as f64, self.tex.h as f64);
+        let (w, h) = self.tex.size();
         let fy = y as f64 + 0.5;
         for (i, o) in out.chunks_exact_mut(4).enumerate() {
             let fx = (x0 + i as i32) as f64 + 0.5;
@@ -132,9 +190,7 @@ impl Shader for TexView {
                 o.fill(0.0);
                 continue;
             }
-            let (u0, u1) = cut(u - self.hu, u + self.hu, w, 2e-3);
-            let (v0, v1) = cut(v - self.hv, v + self.hv, h, 2e-3);
-            let c = self.tex.mean(u0, v0, u1, v1);
+            let c = self.tex.mean(cut(u - self.hu, u + self.hu, w, 2e-3), cut(v - self.hv, v + self.hv, h, 2e-3));
             if c[3] > 1e-6 {
                 let k = 1.0 / c[3];
                 o[0] = (c[0] * k).min(1.0);
@@ -471,8 +527,7 @@ impl Interp<'_> {
         }
         let fill = self.t.gs.fill.rgb;
         let pm = img.render(self.doc, [src.x0, src.y0, src.x1, src.y1], tw as u32, th as u32, fill, self.deadline)?;
-        let tex = Tex::new(&pm.data, tw as usize, th as usize, false);
         let to_tex = Matrix::translate(-src.x0, -src.y0).then(&Matrix::scale(tw / src.width(), th / src.height()));
-        Some(TexView::new(tex, inv.then(&to_tex)))
+        Some(TexView::new(pm.data, tw as usize, th as usize, inv.then(&to_tex)))
     }
 }
