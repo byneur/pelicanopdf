@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! Images. The samples come from h1-image already averaged over the pixels they cover; here they are
 //! placed on the page: upright ones pixel by pixel, the rest through a texture.
 

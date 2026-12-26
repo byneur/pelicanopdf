@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! Chroma upsampling (smooth fancy triangle filter for 2x1 / 1x2 / 2x2, general resampler
 //! for arbitrary 1..=4 sampling factors), color conversion (YCbCr->RGB, YCCK->CMYK, passthrough),
 //! and MCU-row streaming emitter with exact cross-MCU-row fancy vertical filtering.

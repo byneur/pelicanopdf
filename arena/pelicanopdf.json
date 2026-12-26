@@ -9,8 +9,8 @@
     {
       "de": "h1st0ry",
       "tipo": "deriva",
-      "que": "Parte de H1st0ry PDF 0.1.6: todo el motor menos el dibujo de imágenes",
-      "prueba": "https://github.com/byneur/pelicanopdf/blob/v0.1.0/NOTICE.md"
+      "que": "Parte de H1st0ry PDF 0.1.8: todo el motor menos el dibujo de imágenes, patrones y máscaras y el reparto de los JPEG",
+      "prueba": "https://github.com/byneur/pelicanopdf/blob/main/NOTICE"
     }
   ]
 }

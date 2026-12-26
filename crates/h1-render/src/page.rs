@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! The page driver: geometry, the page group and the final image.
 
 use std::sync::Arc;

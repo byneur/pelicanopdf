@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! Operating-system glue: read-only file mapping and a persistent worker pool.
 
 use std::alloc::{GlobalAlloc, Layout, System};

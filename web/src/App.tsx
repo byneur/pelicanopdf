@@ -126,7 +126,7 @@ export default function App() {
       <footer className="dark margen flex flex-wrap gap-x-8 gap-y-2 bg-black py-10 text-[15px] text-white">
         <p className="mr-auto">
           Deriva de <a className="underline underline-offset-4" href="https://github.com/felipe9962/h1st0ry-pdf">H1st0ry PDF</a>, de
-          felipe9962. MIT o Apache-2.0, a elegir.
+          felipe9962. Apache-2.0.
         </p>
         <a className="hover:underline" href="./licencias.txt">Licencias</a>
         <a className="hover:underline" href={GITHUB}>Código</a>

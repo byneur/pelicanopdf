@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! The decoder that shares its work out gives what the one that does not gives: the same bytes for
 //! what can be read, and the same refusal for what cannot.
 

@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! Rasterisation of a triangle mesh into raw colour values.
 //!
 //! Triangles are scan-converted row by row: on each row the crossing of an edge is a function of the

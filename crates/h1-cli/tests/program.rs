@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! The program as it is run: the adapter, which must not change, and the orders for people.
 
 use std::path::PathBuf;

@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! The drawing tape: the paint operations of a page, recorded while its content is interpreted
 //! and painted afterwards band by band, on every thread.
 //!

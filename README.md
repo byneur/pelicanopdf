@@ -6,28 +6,21 @@ Un lector de PDF en Rust, sin dependencias, que se traga lo que le eches. Compit
 [pdf-arena](https://pdf-arena.com/), y se puede probar sin instalar nada en
 [su web](https://byneur.github.io/pelicanopdf/) ([código](web)).
 
-**Deriva de [H1st0ry PDF](https://github.com/felipe9962/h1st0ry-pdf) 0.1.6, de felipe9962**: el analizador, el
+**Deriva de [H1st0ry PDF](https://github.com/felipe9962/h1st0ry-pdf) 0.1.8, de felipe9962**: el analizador, el
 intérprete, las fuentes, los códecs y el rasterizador son suyos, y sin ese trabajo este pelícano no volaría.
-El primer commit es su código tal cual; lo nuestro es todo lo que viene después ([NOTICE.md](NOTICE.md)).
+El commit `b1bfc67` es su código con nuestro nombre; lo nuestro es lo que viene después, y cada fichero que
+hemos cambiado lo dice en su cabecera ([NOTICE](NOTICE)).
 
 ## Qué cambia
 
-- **Imágenes por filas.** Una imagen a 4000 px eran unos 180 MB de RGBA en coma flotante que se reservaban, se
-  escribían y se volvían a leer. Ahora cada banda de la página remuestrea solo las filas que pinta.
-- **Las filas repetidas se hacen una vez.** Al ampliar, muchas filas seguidas salen de la misma línea de muestras.
-- **Remuestreo en dos pasadas**, primero por columnas y luego a lo largo, sin reservar memoria en cada fila.
-- **Lo opaco se copia.** Si nada se ve a través de la imagen, no hay nada que mezclar.
-
-En la 0.2.0:
-
-- **Las líneas de texto se pintan por trozos** que no comparten píxeles. Una fila que cruza una línea entera
-  se topa con cientos de contornos; la que cruza unas pocas letras se resuelve de una pasada.
-- **Los JPEG se reparten entre hilos**: uno lee los datos comprimidos y los demás hacen el resto, por tramos de filas.
-- **El color CMYK se calcula según hace falta**, punto a punto de la tabla, y no la tabla entera de entrada.
-- **Las fuentes de una página se leen a la vez**, antes de empezar a dibujarla.
-- **Un intérprete de instrucciones TrueType** para las fuentes chinas de trazos sueltos (DFKai, MingLiU y
-  parecidas), que sin él salen con las letras a medias. El código es nuestro, a partir de la especificación de
-  OpenType; lo que esta no fija sigue a FreeType ([NOTICE.md](NOTICE.md)).
+- **Los JPEG se reparten mientras se leen.** Un hilo lee los datos comprimidos y los demás hacen el resto por
+  tramos de filas, sin esperarse. También los progresivos.
+- **Las fuentes y las fotos de una página se leen a la vez**, antes de empezar a dibujarla.
+- **Las fotos se reducen sumando columnas enteras**, que se vectoriza bien, y luego a lo largo de la fila.
+- **Lo opaco se copia.** Si nada se ve a través de una foto, no hay nada que mezclar, ni que leer debajo.
+- **Los patrones y las máscaras de un solo dibujo se pintan en su sitio**, sin lienzo aparte. Muchos programas
+  envuelven así cada foto, y las máscaras grandes se reparten entre los núcleos.
+- **Las fotos giradas y tumbadas** se leen según se pintan, sin tablas de sumas ni copias intermedias.
 
 ## Usarlo
 
@@ -55,4 +48,5 @@ leer cada página.
 
 ## Licencia
 
-MIT o Apache-2.0, a elegir, igual que H1st0ry PDF.
+[Apache-2.0](LICENSE), igual que H1st0ry PDF, con los avisos de autoría de [NOTICE](NOTICE). Los datos de terceros
+que van dentro del binario están en [TERCEROS.md](TERCEROS.md).

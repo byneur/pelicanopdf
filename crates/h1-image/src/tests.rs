@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 use super::*;
 use crate::reduce::Row;
 use crate::source::Access;

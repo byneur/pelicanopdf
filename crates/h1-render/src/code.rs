@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! Content streams as compact code.
 //!
 //! A piece of a content stream is turned into operators and operands that need no more reading:

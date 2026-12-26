@@ -1,10 +1,10 @@
 /** Nuestra batería de interactividad, intercalando los dos lectores: suma de tiempos, en milisegundos. */
 const TIEMPOS = [
-  { que: "Ampliar a 4000 px", antes: 3038, ahora: 2296 },
-  { que: "Pasar páginas", antes: 7063, ahora: 6498 },
-  { que: "Abrir", antes: 1303, ahora: 1264 },
+  { que: "Ampliar a 4000 px", antes: 2037, ahora: 1653 },
+  { que: "Pasar páginas", antes: 6503, ahora: 5247 },
+  { que: "Abrir", antes: 1160, ahora: 1017 },
 ]
-const MAYOR = 7063
+const MAYOR = 6503
 const s = (ms: number) => `${(ms / 1000).toLocaleString("es", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} s`
 
 function Barra({ nombre, ms, llena }: { nombre: string; ms: number; llena?: boolean }) {
@@ -33,9 +33,9 @@ export function Procedencia() {
           pelícano no volaría.
         </p>
         <p>
-          Lo nuestro es cómo se comen las imágenes. Antes, ampliar una página con fotos a 4000 píxeles pasaba por unos
-          180 MB de memoria intermedia. Ahora cada franja calcula solo las filas que pinta, y las que se repiten se hacen
-          una vez.
+          Lo nuestro es cómo se come las fotos: las lee todas a la vez, reparte cada JPEG entre los núcleos mientras lo
+          descomprime y no mezcla lo que tapa del todo. También pinta en su sitio los patrones y máscaras que solo llevan
+          un dibujo dentro.
         </p>
       </div>
       <div className="self-end">
@@ -44,7 +44,7 @@ export function Procedencia() {
             <div key={t.que} className="space-y-2">
               <h3 className="text-lg font-semibold">{t.que}</h3>
               <Barra nombre="PelicanoPDF" ms={t.ahora} llena />
-              <Barra nombre="H1st0ry 0.1.6" ms={t.antes} />
+              <Barra nombre="H1st0ry 0.1.8" ms={t.antes} />
             </div>
           ))}
         </div>

@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! Text: the text state, the showing operators and Type 3 glyphs.
 
 use std::sync::{Arc, OnceLock};

@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! The content stream interpreter: graphics state, paths, painting,
 //! forms, transparency groups, soft masks and patterns.
 
@@ -251,7 +252,7 @@ impl Cache {
     }
 
     fn room(&self) -> usize {
-        self.room.unwrap_or_else(|| h1_core::sys::pool().threads().saturating_mul(ROOM_EACH).clamp(ROOM, 2 * ROOM))
+        self.room.unwrap_or_else(|| h1_core::sys::pool().threads().saturating_mul(ROOM_EACH).clamp(ROOM, ROOM.saturating_mul(2)))
     }
 
     /// Forgets everything that can be made again.

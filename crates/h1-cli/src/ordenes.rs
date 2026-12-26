@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! What the program does for a person: `ver`, `info`, `texto` and `dibujar`. The first argument
 //! says which; with any other one the program is the adapter in `main.rs`.
 

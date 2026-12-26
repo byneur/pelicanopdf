@@ -2,17 +2,84 @@
 Procedencia y avisos
 ==============================================================================
 
-# Procedencia y avisos de terceros
+PelicanoPDF
+Copyright 2026 byneur
 
-**PelicanoPDF es una obra derivada de [H1st0ry PDF](https://github.com/felipe9962/h1st0ry-pdf)**, de
-felipe9962 («The H1st0ry PDF authors»): parte de su versión 0.1.6 (commit
-`97d980986afb311d50ac5bb28e501fbd60748a7c`), publicada con licencia MIT o Apache-2.0, a elegir. Suyo es casi
-todo el motor. Los crates conservan su prefijo `h1-` para que se vea de dónde vienen, y el primer commit de
-este repositorio es su código sin cambios: todo lo que hemos hecho nosotros es lo que viene después.
+    https://github.com/byneur/pelicanopdf
 
-PelicanoPDF se publica con las mismas licencias ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)),
-con su aviso de copyright intacto. No enlaza ninguna biblioteca de terceros. El binario lleva dentro estos
-datos ajenos, cada uno con su licencia:
+PelicanoPDF es una obra derivada de H1st0ry PDF 0.1.8, de felipe9962. Los
+ficheros que hemos cambiado lo dicen en su cabecera, y el historial de git
+dice qué. Se publica con la Licencia Apache, versión 2.0 (fichero LICENSE).
+
+PelicanoPDF is a derivative work of H1st0ry PDF 0.1.8, by felipe9962. The
+files we changed say so at the top. Licensed under the Apache License,
+Version 2.0 (see the LICENSE file).
+
+El aviso de H1st0ry PDF, tal cual / The notice of H1st0ry PDF, as it is:
+
+----------------------------------------------------------------------
+
+H1st0ry PDF
+Copyright 2026 felipe9962
+
+H1st0ry PDF es un lector de PDF con motor propio, escrito desde cero en
+Rust. Lo ha creado y lo mantiene felipe9962.
+
+    https://github.com/felipe9962/h1st0ry-pdf
+
+Se publica con la Licencia Apache, versión 2.0 (fichero LICENSE). Quien
+distribuya este programa, una parte de él o una obra derivada tiene que,
+según la sección 4 de la licencia:
+
+  - dar con ella una copia de la licencia;
+  - poner en los ficheros que haya cambiado un aviso bien visible de que
+    los ha cambiado;
+  - conservar los avisos de autoría que lleva el código, y
+  - llevar una copia legible de este aviso: en un fichero NOTICE, en la
+    documentación o donde el programa muestre los avisos de terceros.
+
+La licencia no da permiso para usar los nombres «H1st0ry» y «H1st0ry PDF»
+salvo para decir de dónde viene la obra (sección 6).
+
+Este resumen no cambia la licencia: lo que vale es su texto.
+
+----------------------------------------------------------------------
+
+H1st0ry PDF is a PDF reader with its own engine, written from scratch in
+Rust. Created and maintained by felipe9962.
+
+    https://github.com/felipe9962/h1st0ry-pdf
+
+Licensed under the Apache License, Version 2.0 (see the LICENSE file).
+Under section 4 of the licence, whoever distributes this program, a part
+of it or a derivative work must:
+
+  - give recipients a copy of the licence;
+  - mark the files they changed with a prominent notice saying so;
+  - keep the attribution notices the source carries, and
+  - carry a readable copy of this notice: in a NOTICE file, in the
+    documentation or wherever the program displays third-party notices.
+
+The licence grants no permission to use the names "H1st0ry" and
+"H1st0ry PDF" except to say where the work comes from (section 6).
+
+This summary does not change the licence: its text is what counts.
+
+----------------------------------------------------------------------
+
+Los datos de terceros que van dentro del binario (fuentes, CMaps, listas
+de glifos y el diccionario de Brotli) tienen cada uno su licencia: están
+en TERCEROS.md.
+
+Third-party data shipped inside the binary (fonts, CMaps, glyph lists and
+the Brotli dictionary) keep their own licences: see TERCEROS.md.
+
+==============================================================================
+# Avisos de terceros
+
+PelicanoPDF deriva de [H1st0ry PDF](https://github.com/felipe9962/h1st0ry-pdf) 0.1.8, de felipe9962, y se
+publica como él con licencia Apache-2.0 ([LICENSE](LICENSE)), con los avisos de autoría de [NOTICE](NOTICE). No enlaza ninguna biblioteca de terceros: solo la biblioteca
+estándar de Rust. El binario sí lleva dentro estos datos ajenos, cada uno con su licencia:
 
 | Qué | Para qué | Licencia |
 |---|---|---|
@@ -94,36 +161,10 @@ attached.
 ```
 
 ==============================================================================
-PelicanoPDF y H1st0ry PDF: MIT
-==============================================================================
-
-MIT License
-
-Copyright (c) 2026 The H1st0ry PDF authors
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-==============================================================================
 PelicanoPDF y H1st0ry PDF: Apache-2.0
 ==============================================================================
 
-Apache License
+                              Apache License
                         Version 2.0, January 2004
                      http://www.apache.org/licenses/
 

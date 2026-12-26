@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! PDF images: from an image XObject or an inline image to the pixels of any rectangle of it, at any size.
 //!
 //! Every output pixel is the exact average of the samples under it, each one converted to device RGB and

@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! Predictors undone fast: the PNG filters with the pixel to the left kept in registers.
 
 use h1_core::filters::{PredictorParams, png_unfilter_row, tiff_unpredict_row};

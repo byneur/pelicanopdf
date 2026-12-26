@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! `pelicanopdf FILE.pdf SIDE_PX PREFIX PAGE [PAGE...]`
 //!
 //! Opens the document once and draws each page with its longest side at

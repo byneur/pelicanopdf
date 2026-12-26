@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! Entropy decoding engines for:
 //! - Streaming single-scan interleaved sequential (SOF0/SOF1)
 //! - Multi-scan / non-interleaved sequential (SOF0/SOF1)
