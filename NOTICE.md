@@ -6,6 +6,11 @@ felipe9962 («The H1st0ry PDF authors»): parte de su versión 0.1.6 (commit
 todo el motor. Los crates conservan su prefijo `h1-` para que se vea de dónde vienen, y el primer commit de
 este repositorio es su código sin cambios: todo lo que hemos hecho nosotros es lo que viene después.
 
+El intérprete de instrucciones TrueType ([`crates/h1-ttf/src/program.rs`](crates/h1-ttf/src/program.rs)) no
+lleva código de otros, pero sí tres datos tomados de [FreeType](https://freetype.org/), donde la especificación
+de OpenType no dice qué hacer: el ángulo de unos 3° por debajo del cual `ISECT` da dos rectas por paralelas, el
+mínimo `0x400` de la proyección del vector de libertad, y qué familias de fuentes necesitan ejecutar su programa.
+
 PelicanoPDF se publica con las mismas licencias ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)),
 con su aviso de copyright intacto. No enlaza ninguna biblioteca de terceros. El binario lleva dentro estos
 datos ajenos, cada uno con su licencia:

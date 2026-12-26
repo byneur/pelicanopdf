@@ -1,15 +1,22 @@
 //! The programs of a font: the instructions that place the points of its glyphs, from the
-//! "Instruction set" and "Graphics state" chapters of the OpenType specification.
+//! "Instruction set" and "Graphics state" chapters of the OpenType specification. What the
+//! specification leaves open goes as in FreeType: the angle under which ISECT takes two lines for
+//! parallel, the least projection of the freedom vector (`0x400`), and which families need this.
 //!
 //! Most outlines are drawn as they are stored, and their programs only fit them to coarse grids.
 //! There are a few fonts, though, whose glyphs are stored as loose strokes that the program brings
 //! together: without running it, they come out broken. It is run here at one pixel for each unit of
 //! the font, so fitting to the grid does not change the shapes.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use crate::reader::{read_i16, read_u16};
 
-/// Instructions a program may take; moving many points at once counts as many.
-const MAX_STEPS: usize = 2_000_000;
+/// Instructions that the programs of a glyph may take, with those of all its components; moving many
+/// points at once counts as many.
+pub(crate) const MAX_STEPS: usize = 2_000_000;
+/// Instructions that a font may waste in glyphs that fail before its programs are given up.
+const MAX_WASTE: usize = 10 * MAX_STEPS;
 const MAX_STACK: usize = 1 << 16;
 const MAX_CALLS: usize = 64;
 /// One, in the 2.14 numbers of unit vectors, and in the 26.6 numbers of distances.
@@ -156,6 +163,7 @@ pub struct Fitter {
     state: State,
     /// Pixels per em, one for each unit.
     ppem: i32,
+    wasted: AtomicUsize,
 }
 
 impl Fitter {
@@ -172,6 +180,7 @@ impl Fitter {
             twilight,
             state: State::default(),
             ppem: i32::from(units_per_em),
+            wasted: AtomicUsize::new(0),
         };
         for code in [Code::Font, Code::Prep] {
             let mut vm = Machine::new(&fitter, &[], Zone::default(), State::default());
@@ -186,13 +195,26 @@ impl Fitter {
     }
 
     /// Runs the program of a glyph over its points, the last four of which are its phantom points.
-    pub(crate) fn fit(&self, code: &[u8], zone: Zone) -> Run<Zone> {
+    /// `left` is how many instructions the glyph has left.
+    pub(crate) fn fit(&self, code: &[u8], zone: Zone, left: &mut usize) -> Run<Zone> {
         if code.is_empty() || self.state.control & 1 != 0 {
             return Ok(zone);
         }
+        // Each program starts from a copy of what the font left ready.
+        let ready = self.functions.len() + self.instructions.len() + self.cvt.len() + self.storage.len() + self.twilight.org.len();
+        if self.wasted.load(Ordering::Relaxed) > MAX_WASTE || ready / 8 > *left {
+            return Err(Failed);
+        }
         let state = if self.state.control & 2 != 0 { State::default() } else { self.state.clone() };
         let mut vm = Machine::new(self, code, zone, state);
-        vm.run(Code::Glyph)?;
+        let before = *left;
+        vm.steps = MAX_STEPS - before + ready / 8;
+        let done = vm.run(Code::Glyph);
+        *left = MAX_STEPS.saturating_sub(vm.steps);
+        if let Err(e) = done {
+            self.wasted.fetch_add(before - *left, Ordering::Relaxed);
+            return Err(e);
+        }
         let [_, zone] = vm.zones;
         Ok(zone)
     }
@@ -1037,7 +1059,7 @@ mod tests {
 
     /// The first four points after a program, in units.
     fn after(code: &[u8]) -> Vec<Vector> {
-        let z = fitter(&[], &[]).unwrap().fit(code, square()).unwrap();
+        let z = fitter(&[], &[]).unwrap().fit(code, square(), &mut { MAX_STEPS }).unwrap();
         z.cur[..4].iter().map(|p| p.map(|c| c / PIXEL)).collect()
     }
 
@@ -1092,7 +1114,20 @@ mod tests {
         assert!(fitter(&[], &[0xB0, 0, 0x58]).is_none());
         // Glyphs whose fitting the font turns off stay as they are.
         let f = fitter(&[], &[0xB1, 1, 1, 0x8E]).unwrap();
-        assert_eq!(f.fit(&[0xB0, 3, 0x2B], square()).unwrap().cur, square().org);
+        assert_eq!(f.fit(&[0xB0, 3, 0x2B], square(), &mut { MAX_STEPS }).unwrap().cur, square().org);
+    }
+
+    #[test]
+    fn shares_the_limit() {
+        // A program that never ends takes all that its glyph has left, and in the end the font's.
+        let forever = [0xB0, 1, 0xB8, 0xFF, 0xFC, 0x1C];
+        let f = fitter(&[], &[]).unwrap();
+        for _ in 0..12 {
+            let mut left = MAX_STEPS;
+            assert!(f.fit(&forever, square(), &mut left).is_err());
+            assert!(f.fit(&forever, square(), &mut left).is_err() && left <= 1 || f.wasted.load(Ordering::Relaxed) > MAX_WASTE);
+        }
+        assert!(f.fit(&[0x01], square(), &mut { MAX_STEPS }).is_err());
     }
 
     #[test]
@@ -1121,7 +1156,7 @@ mod tests {
                 code.push((next() >> 16) as u8);
             }
             let Some(f) = fitter(&[], &code[..code.len() / 2 * (next() & 1) as usize]) else { continue };
-            done += usize::from(f.fit(&code, square()).is_ok());
+            done += usize::from(f.fit(&code, square(), &mut { MAX_STEPS }).is_ok());
         }
         assert!(done > 100, "only {done} programs ran to their end");
     }

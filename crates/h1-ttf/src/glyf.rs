@@ -1,7 +1,7 @@
 //! `loca` and `glyf` table parsing and unhinted quadratic outline extraction.
 
 use crate::OutlineSink;
-use crate::program::{Fitter, Zone};
+use crate::program::{Fitter, MAX_STEPS, Zone};
 use crate::reader::{Cursor, f2dot14_to_f64, read_i16, read_u16, read_u32};
 
 const MAX_COMPOSITE_DEPTH: usize = 32;
@@ -254,12 +254,12 @@ impl Fit<'_> {
     }
 
     /// Runs `code` over the points of a glyph. If it goes wrong they stay where they were.
-    fn run(&self, code: &[u8], g: &mut GlyphBuilder) {
+    fn run(&self, code: &[u8], g: &mut GlyphBuilder, budget: &mut OutlineBudget) {
         let n = g.points.len();
         let fixed = |v: f64| (v * 64.0).round() as i32;
         let org = g.points.iter().map(|p| [fixed(p.x), fixed(p.y)]).chain(g.phantom.iter().map(|p| p.map(fixed))).collect();
         let on = g.points.iter().map(|p| p.on_curve).chain([true; 4]).collect();
-        let Ok(zone) = self.fitter.fit(code, Zone::new(org, on, g.contour_ends.clone())) else { return };
+        let Ok(zone) = self.fitter.fit(code, Zone::new(org, on, g.contour_ends.clone()), &mut budget.steps_left) else { return };
         let back = |v: [i32; 2]| v.map(|c| f64::from(c) / 64.0);
         for ((p, at), on) in g.points.iter_mut().zip(&zone.cur).zip(&zone.on) {
             [p.x, p.y] = back(*at);
@@ -274,6 +274,8 @@ impl Fit<'_> {
 struct OutlineBudget {
     components_left: usize,
     points_left: usize,
+    /// For the programs of the glyph and of its components.
+    steps_left: usize,
     visited: Vec<u16>,
 }
 
@@ -291,6 +293,7 @@ pub(crate) fn outline(
     let mut budget = OutlineBudget {
         components_left: MAX_COMPOSITE_COMPONENTS,
         points_left: MAX_TOTAL_POINTS,
+        steps_left: MAX_STEPS,
         visited: Vec::with_capacity(8),
     };
     collect_glyph(glyf, loca, fmt, num_glyphs, glyph, fit, &mut builder, &mut budget);
@@ -337,7 +340,7 @@ fn collect_glyph(
         if let Some(fit) = fit {
             let at = 12 + num_contours as usize * 2;
             let len = usize::from(read_u16(slice, at - 2).unwrap_or(0));
-            fit.run(slice.get(at..at + len).unwrap_or(&[]), out);
+            fit.run(slice.get(at..at + len).unwrap_or(&[]), out, budget);
         }
     } else {
         decode_composite_glyph(glyf, loca, fmt, num_glyphs, slice, fit, out, budget);
@@ -600,7 +603,7 @@ fn decode_composite_glyph(
             if let (Some(fit), true) = (fit, (flags & WE_HAVE_INSTRUCTIONS) != 0) {
                 let len = usize::from(cursor.read_u16().unwrap_or(0));
                 let at = slice.len() - cursor.remaining();
-                fit.run(slice.get(at..at + len).unwrap_or(&[]), out);
+                fit.run(slice.get(at..at + len).unwrap_or(&[]), out, budget);
             }
             break;
         }

@@ -25,8 +25,9 @@ En la 0.2.0:
 - **Los JPEG se reparten entre hilos**: uno lee los datos comprimidos y los demás hacen el resto, por tramos de filas.
 - **El color CMYK se calcula según hace falta**, punto a punto de la tabla, y no la tabla entera de entrada.
 - **Las fuentes de una página se leen a la vez**, antes de empezar a dibujarla.
-- **Un intérprete de instrucciones TrueType**, escrito desde la especificación, para las fuentes chinas de trazos
-  sueltos (DFKai, MingLiU y parecidas), que sin él salen con las letras a medias.
+- **Un intérprete de instrucciones TrueType** para las fuentes chinas de trazos sueltos (DFKai, MingLiU y
+  parecidas), que sin él salen con las letras a medias. El código es nuestro, a partir de la especificación de
+  OpenType; lo que esta no fija sigue a FreeType ([NOTICE.md](NOTICE.md)).
 
 ## Usarlo
 
