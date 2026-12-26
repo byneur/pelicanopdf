@@ -462,6 +462,11 @@ impl Shader for Gradient {
         (all || self.background.is_some()) && self.inv.is_finite()
     }
 
+    /// Solo guarda su tabla de colores.
+    fn light(&self) -> bool {
+        true
+    }
+
     fn row(&self, y: i32, x0: i32, out: &mut [f32]) {
         let m = &self.inv;
         let fy = y as f64 + 0.5;

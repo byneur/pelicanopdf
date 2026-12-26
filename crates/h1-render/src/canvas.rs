@@ -293,6 +293,7 @@ pub(crate) struct Listed {
     pub lim: IRect,
     pub shader: Arc<dyn Shader>,
     pub alpha: f32,
+    pub smask: Option<Arc<SoftMask>>,
 }
 
 /// The fills that a canvas puts off, at most: a list longer than this is no lighter to keep than
@@ -628,7 +629,7 @@ impl Canvas {
         let Some(fills) = self.listing.take() else { return };
         self.layers[0].make();
         for f in &fills {
-            self.fill_with_cov(&f.cov, f.lim, None, &Paint { src: Source::Shader(&f.shader), alpha: f.alpha, blend: Blend::Normal, smask: None });
+            self.fill_with_cov(&f.cov, f.lim, None, &Paint { src: Source::Shader(&f.shader), alpha: f.alpha, blend: Blend::Normal, smask: f.smask.as_ref() });
         }
     }
 
@@ -814,8 +815,35 @@ impl Canvas {
         }
     }
 
+    /// Whether paint can wait, on a canvas that puts it off: laid the usual way on a bottom layer,
+    /// which is what there is while this holds, it is painted later as it would be now.
+    fn can_wait(&self, p: &Paint<'_>) -> bool {
+        self.listing.as_ref().is_some_and(|l| l.len() < LISTED_MOST) && p.blend == Blend::Normal && matches!(p.src, Source::Shader(sh) if sh.light())
+    }
+
+    /// Puts off a fill that [`Canvas::can_wait`].
+    fn put_off(&mut self, cov: Arc<Cov>, lim: IRect, p: &Paint<'_>) {
+        if let (Some(list), Source::Shader(sh)) = (&mut self.listing, &p.src)
+            && p.alpha > 0.0
+            && !cov.is_empty()
+        {
+            list.push(Listed { cov, lim, shader: Arc::clone(sh), alpha: p.alpha, smask: p.smask.cloned() });
+        }
+    }
+
     /// Paints a mask through the clip.
     pub fn fill_mask(&mut self, m: Mask, clip: &Clip, p: &Paint<'_>) {
+        // Una figura sin más recorte que un rectángulo también puede esperar.
+        if self.can_wait(p)
+            && clip.mask.is_none()
+            && let Mask::Cov(c) | Mask::Lone(c) = &m
+        {
+            let lim = self.rect().intersect(&clip.rect);
+            if !lim.is_empty() && !c.is_empty() {
+                self.put_off(Arc::new(c.clone()), lim, p);
+            }
+            return;
+        }
         match (&mut self.tape, m) {
             (Some(t), Mask::Cov(c) | Mask::Lone(c)) => t.fill(Arc::new(c), clip, p),
             (Some(t), Mask::Shape(s)) => t.shape(s, clip, p),
@@ -1120,19 +1148,10 @@ impl Canvas {
         if lim.is_empty() {
             return;
         }
-        // Paint that can wait does, on a canvas that puts it off: laid the usual way on a bottom
-        // layer, which is what there is while this holds, it is painted later as it would be now.
-        if let Source::Shader(sh) = p.src
-            && self.listing.as_ref().is_some_and(|l| l.len() < LISTED_MOST)
-            && sh.light()
-            && p.blend == Blend::Normal
-            && p.smask.is_none()
-        {
+        if self.can_wait(p) {
             if p.alpha > 0.0 {
                 let cov = self.resolve_clip(clip, lim).unwrap_or_else(|| Arc::new(Cov::rect(lim)));
-                if let (false, Some(list)) = (cov.is_empty(), &mut self.listing) {
-                    list.push(Listed { cov, lim, shader: sh.clone(), alpha: p.alpha });
-                }
+                self.put_off(cov, lim, p);
             }
             return;
         }

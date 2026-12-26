@@ -9,7 +9,7 @@
 
 use std::cell::RefCell;
 use std::ops::Range;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use h1_core::cov::{Cov, Span};
@@ -17,7 +17,7 @@ use h1_core::geom::IRect;
 use h1_core::simd::{over, unpremultiply};
 use h1_core::sys::{SharedMut, pool};
 
-use crate::canvas::{Layer, Listed, Shader};
+use crate::canvas::{Layer, Listed, Shader, shade_row};
 use crate::tape::{BAND_VALUES, PARTS_WORTH};
 use crate::tex::LayerShader;
 
@@ -102,6 +102,17 @@ fn fill_row(f: &Listed, y: i32, until: i32, x0: i32, row: &mut [f32], made: &mut
         };
         let n = (cx1 - cx0) as usize;
         let dst = &mut row[(cx0 - x0) as usize * 4..][..n * 4];
+        if let Some(m) = &f.smask {
+            // Lo que deja la máscara, antes que lo que cubre la figura: así redondea el otro camino.
+            made.clear();
+            made.resize(n * 4, 0.0);
+            shade_row(&*f.shader, y, cx0, until, made);
+            for (i, q) in made.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                q[3] *= f.alpha * m.at(cx0 + i as i32, y);
+            }
+            over(dst, made, 1.0, s);
+            continue;
+        }
         if f.shader.show(y, cx0, n, until, &mut |src| over(dst, src, f.alpha, s)) {
             continue;
         }
@@ -203,6 +214,11 @@ impl Tiles {
         unpremultiply(out);
     }
 
+    /// Si todo lo que pinta pasa por una máscara: no merece la pena mirar qué tapa.
+    fn sheer(&self) -> bool {
+        self.cells.iter().flat_map(|c| &c.fills).all(|f| f.smask.is_some())
+    }
+
     /// All the pixels, made once.
     fn whole(&self) -> &LayerShader {
         self.whole.get_or_init(|| {
@@ -230,6 +246,9 @@ impl Shader for Tiles {
         for c in &self.cells {
             for f in &c.fills {
                 f.shader.holds(note);
+                if let Some(m) = &f.smask {
+                    note(Arc::as_ptr(m) as usize, std::mem::size_of_val(&m.data[..]));
+                }
             }
         }
         if let Some(whole) = self.whole.get() {
@@ -238,12 +257,14 @@ impl Shader for Tiles {
     }
 
     fn ready(&self) {
-        self.whole();
+        if !self.sheer() {
+            self.whole();
+        }
     }
 
     /// What hides is told by the pixels alone: they are all made for it, once, and kept.
     fn hides(&self, r: IRect) -> bool {
-        self.whole().hides(r)
+        !self.sheer() && self.whole().hides(r)
     }
 
     fn show(&self, y: i32, x0: i32, n: usize, until: i32, with: &mut dyn FnMut(&[f32])) -> bool {
@@ -294,7 +315,7 @@ mod tests {
     use h1_core::raster::{FillRule, Raster};
 
     use super::*;
-    use crate::canvas::{Blend, Canvas, Clip, Paint, Source};
+    use crate::canvas::{Blend, Canvas, Clip, Mask, Paint, SoftMask, Source};
 
     /// Colours that can wait: made from the place of each pixel, some letting what is under them
     /// be seen, and nothing outside `rect`.
@@ -381,7 +402,13 @@ mod tests {
                         raster.polygon(&[[x0, y0], [x0 + 0.6 * w, y0 + 0.1 * h], [x0 + 0.2 * w, y0 + 0.7 * h]]);
                         (lim, raster.finish(FillRule::NonZero))
                     };
-                    fills.push(Listed { cov: Arc::new(cov), lim, shader: wave, alpha: if solid || i == 0 { 1.0 } else { 0.6 } });
+                    // Máscaras que no llegan a los bordes, por dentro y por fuera de lo que se pinta.
+                    let smask = (!solid && (k + i) % 3 == 0).then(|| {
+                        let r = IRect { x0: rect.x0 + 2, y0: rect.y0 - 1, x1: rect.x1 + 1, y1: rect.y1 - 3 };
+                        let n = r.width().max(0) as usize * r.height().max(0) as usize;
+                        Arc::new(SoftMask { rect: r, data: (0..n).map(|i| (i * 7 % 101) as f32 / 100.0).collect(), outside: 0.3 })
+                    });
+                    fills.push(Listed { cov: Arc::new(cov), lim, shader: wave, alpha: if solid || i == 0 { 1.0 } else { 0.6 }, smask });
                 }
                 out.push(Cell { rect, edge: cov, fills });
             }
@@ -513,7 +540,19 @@ mod tests {
             for i in 0..light as i32 {
                 let lim = IRect { x0: 9 + i, y0: i, x1: 650 - 3 * i, y1: 200 + i };
                 let wave: Arc<dyn Shader> = Arc::new(Wave { rect: lim, k: i as u32, solid: false, shows: i % 2 == 0 });
-                c.fill_clip(&Clip::rect(lim), &Paint { src: Source::Shader(&wave), alpha: [1.0, 0.5, 0.0][i as usize % 3], blend, smask: None });
+                let r = IRect { x0: 40, y0: 20, x1: 500, y1: 150 };
+                let mask = Arc::new(SoftMask { rect: r, data: (0..460 * 130).map(|i| (i % 97) as f32 / 96.0).collect(), outside: 0.6 });
+                let p = Paint { src: Source::Shader(&wave), alpha: [1.0, 0.5, 0.0][i as usize % 3], blend, smask: (i % 4 == 1).then_some(&mask) };
+                if i % 2 == 0 {
+                    c.fill_clip(&Clip::rect(lim), &p);
+                } else {
+                    // Una figura, y con otra al lado que comparte su borde.
+                    let mut raster = Raster::new();
+                    raster.begin(rect);
+                    raster.polygon(&[[20.3, 10.2], [600.5, 40.7], [300.1, 260.9]]);
+                    let cov = raster.finish(FillRule::NonZero);
+                    c.fill_mask(if i % 4 == 1 { Mask::Cov(cov) } else { Mask::Lone(cov) }, &Clip::rect(lim), &p);
+                }
             }
             if then {
                 let p = Paint { src: Source::Solid([1.0, 0.25, 0.0]), alpha: 0.7, blend: Blend::Normal, smask: None };
