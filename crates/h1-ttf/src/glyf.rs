@@ -1,12 +1,11 @@
 //! `loca` and `glyf` table parsing and unhinted quadratic outline extraction.
 
 use crate::OutlineSink;
-use crate::program::{Fitter, MAX_STEPS, Zone};
 use crate::reader::{Cursor, f2dot14_to_f64, read_i16, read_u16, read_u32};
 
-const MAX_COMPOSITE_DEPTH: usize = 32;
-const MAX_COMPOSITE_COMPONENTS: usize = 1024;
-const MAX_TOTAL_POINTS: usize = 65_536;
+pub(crate) const MAX_COMPOSITE_DEPTH: usize = 32;
+pub(crate) const MAX_COMPOSITE_COMPONENTS: usize = 1024;
+pub(crate) const MAX_TOTAL_POINTS: usize = 65_536;
 
 // Simple glyph point flags
 const ON_CURVE_POINT: u8 = 0x01;
@@ -23,8 +22,8 @@ const WE_HAVE_A_SCALE: u16 = 0x0008;
 const MORE_COMPONENTS: u16 = 0x0020;
 const WE_HAVE_AN_X_AND_Y_SCALE: u16 = 0x0040;
 const WE_HAVE_A_TWO_BY_TWO: u16 = 0x0080;
-const WE_HAVE_INSTRUCTIONS: u16 = 0x0100;
-const USE_MY_METRICS: u16 = 0x0200;
+pub(crate) const WE_HAVE_INSTRUCTIONS: u16 = 0x0100;
+pub(crate) const USE_MY_METRICS: u16 = 0x0200;
 const SCALED_COMPONENT_OFFSET: u16 = 0x0800;
 const UNSCALED_COMPONENT_OFFSET: u16 = 0x1000;
 
@@ -223,98 +222,49 @@ pub(crate) fn glyph_bbox(
 }
 
 #[derive(Clone, Copy)]
-struct Point {
-    x: f64,
-    y: f64,
-    on_curve: bool,
+pub(crate) struct Point {
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) on_curve: bool,
 }
 
 #[derive(Default)]
-struct GlyphBuilder {
-    points: Vec<Point>,
-    contour_ends: Vec<usize>,
-    /// Phantom points, when programs run: the origin and the advance across, and the same down.
-    phantom: [[f64; 2]; 4],
+pub(crate) struct GlyphBuilder {
+    pub(crate) points: Vec<Point>,
+    pub(crate) contour_ends: Vec<usize>,
+    /// The glyph is made of others and says, with a program of its own, how they go together.
+    pub(crate) programmed: bool,
 }
 
-/// What it takes to run the programs of the glyphs.
-pub(crate) struct Fit<'a> {
-    pub fitter: &'a Fitter,
-    /// The advance width and the left side bearing of a glyph.
-    pub metrics: &'a dyn Fn(u16) -> (u16, i16),
+pub(crate) struct OutlineBudget {
+    pub(crate) components_left: usize,
+    pub(crate) points_left: usize,
+    pub(crate) visited: Vec<u16>,
 }
 
-impl Fit<'_> {
-    /// Phantom points of a glyph as it is stored.
-    fn phantom(&self, slice: &[u8], glyph: u16) -> [[f64; 2]; 4] {
-        let (advance, bearing) = (self.metrics)(glyph);
-        let at = |o| f64::from(read_i16(slice, o).unwrap_or(0));
-        let x = at(2) - f64::from(bearing);
-        [[x, 0.0], [x + f64::from(advance), 0.0], [0.0, at(8)], [0.0, at(4)]]
-    }
-
-    /// Runs `code` over the points of a glyph. If it goes wrong they stay where they were.
-    fn run(&self, code: &[u8], g: &mut GlyphBuilder, budget: &mut OutlineBudget) {
-        let n = g.points.len();
-        let fixed = |v: f64| (v * 64.0).round() as i32;
-        let org = g.points.iter().map(|p| [fixed(p.x), fixed(p.y)]).chain(g.phantom.iter().map(|p| p.map(fixed))).collect();
-        let on = g.points.iter().map(|p| p.on_curve).chain([true; 4]).collect();
-        let Ok(zone) = self.fitter.fit(code, Zone::new(org, on, g.contour_ends.clone()), &mut budget.steps_left) else { return };
-        let back = |v: [i32; 2]| v.map(|c| f64::from(c) / 64.0);
-        for ((p, at), on) in g.points.iter_mut().zip(&zone.cur).zip(&zone.on) {
-            [p.x, p.y] = back(*at);
-            p.on_curve = *on;
-        }
-        for (p, at) in g.phantom.iter_mut().zip(&zone.cur[n..]) {
-            *p = back(*at);
+impl OutlineBudget {
+    pub(crate) fn new() -> OutlineBudget {
+        OutlineBudget {
+            components_left: MAX_COMPOSITE_COMPONENTS,
+            points_left: MAX_TOTAL_POINTS,
+            visited: Vec::with_capacity(8),
         }
     }
 }
 
-struct OutlineBudget {
-    components_left: usize,
-    points_left: usize,
-    /// For the programs of the glyph and of its components.
-    steps_left: usize,
-    visited: Vec<u16>,
-}
-
-/// Extract unhinted outline for `glyph` into `sink`. Returns `true` if any contour was emitted.
-pub(crate) fn outline(
-    glyf: &[u8],
-    loca: &[u8],
-    fmt: LocaFormat,
-    num_glyphs: u16,
-    glyph: u16,
-    fit: Option<&Fit>,
-    sink: &mut dyn OutlineSink,
-) -> bool {
+/// Collect the unhinted outline of `glyph`, as its points and where its contours end.
+pub(crate) fn collect(glyf: &[u8], loca: &[u8], fmt: LocaFormat, num_glyphs: u16, glyph: u16) -> GlyphBuilder {
     let mut builder = GlyphBuilder::default();
-    let mut budget = OutlineBudget {
-        components_left: MAX_COMPOSITE_COMPONENTS,
-        points_left: MAX_TOTAL_POINTS,
-        steps_left: MAX_STEPS,
-        visited: Vec::with_capacity(8),
-    };
-    collect_glyph(glyf, loca, fmt, num_glyphs, glyph, fit, &mut builder, &mut budget);
-    if let (Some(fit), Some(slice)) = (fit, glyph_slice(glyf, loca, fmt, num_glyphs, glyph)) {
-        // Programs may move the origin.
-        let by = builder.phantom[0][0] - fit.phantom(slice, glyph)[0][0];
-        if by != 0.0 {
-            builder.points.iter_mut().for_each(|p| p.x -= by);
-        }
-    }
-    emit_outline(&builder, sink)
+    collect_glyph(glyf, loca, fmt, num_glyphs, glyph, &mut builder, &mut OutlineBudget::new());
+    builder
 }
 
-#[allow(clippy::too_many_arguments)]
 fn collect_glyph(
     glyf: &[u8],
     loca: &[u8],
     fmt: LocaFormat,
     num_glyphs: u16,
     glyph: u16,
-    fit: Option<&Fit>,
     out: &mut GlyphBuilder,
     budget: &mut OutlineBudget,
 ) {
@@ -332,23 +282,15 @@ fn collect_glyph(
     }
 
     budget.visited.push(glyph);
-    if let Some(fit) = fit {
-        out.phantom = fit.phantom(slice, glyph);
-    }
     if num_contours > 0 {
         decode_simple_glyph(slice, num_contours as usize, out, budget);
-        if let Some(fit) = fit {
-            let at = 12 + num_contours as usize * 2;
-            let len = usize::from(read_u16(slice, at - 2).unwrap_or(0));
-            fit.run(slice.get(at..at + len).unwrap_or(&[]), out, budget);
-        }
     } else {
-        decode_composite_glyph(glyf, loca, fmt, num_glyphs, slice, fit, out, budget);
+        decode_composite_glyph(glyf, loca, fmt, num_glyphs, slice, out, budget);
     }
     budget.visited.pop();
 }
 
-fn decode_simple_glyph(
+pub(crate) fn decode_simple_glyph(
     slice: &[u8],
     num_contours: usize,
     out: &mut GlyphBuilder,
@@ -483,80 +425,122 @@ fn decode_simple_glyph(
     out.points.truncate(base_pt + kept);
 }
 
-#[allow(clippy::too_many_arguments)]
+/// One of the glyphs another is made of, and how it is laid.
+pub(crate) struct Part {
+    pub(crate) flags: u16,
+    pub(crate) glyph: u16,
+    /// The two values that say where it goes, read as lengths and as the numbers of two points.
+    pub(crate) lengths: [i32; 2],
+    pub(crate) points: [usize; 2],
+    /// `[x', y'] = [a*x + c*y, b*x + d*y]`, as `[a, b, c, d]`.
+    pub(crate) by: [f64; 4],
+}
+
+impl Part {
+    /// Where the part goes: by the lengths its record gives, or so that one of its points (`mine`) lands on
+    /// one of those laid before it (`theirs`).
+    pub(crate) fn offset(&self, theirs: Option<(f64, f64)>, mine: Option<(f64, f64)>) -> (f64, f64) {
+        let [a, b, c, d] = self.by;
+        if (self.flags & ARGS_ARE_XY_VALUES) != 0 {
+            let dx = f64::from(self.lengths[0]);
+            let dy = f64::from(self.lengths[1]);
+            let scaled = (self.flags & SCALED_COMPONENT_OFFSET) != 0 && (self.flags & UNSCALED_COMPONENT_OFFSET) == 0;
+            if scaled { (a * dx + c * dy, b * dx + d * dy) } else { (dx, dy) }
+        } else if let (Some(theirs), Some(mine)) = (theirs, mine) {
+            (theirs.0 - mine.0, theirs.1 - mine.1)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+}
+
+/// The parts of a glyph made of others, in the order its record gives them.
+pub(crate) struct Parts<'a> {
+    cursor: Cursor<'a>,
+    more: bool,
+    /// The record was read to its last part, and not cut short.
+    pub(crate) whole: bool,
+}
+
+impl<'a> Parts<'a> {
+    pub(crate) fn new(slice: &'a [u8]) -> Parts<'a> {
+        Parts { cursor: Cursor::with_offset(slice, 10), more: true, whole: false }
+    }
+
+    /// How much of the record comes after the parts read so far.
+    pub(crate) fn rest(&self) -> usize {
+        self.cursor.remaining()
+    }
+}
+
+impl Iterator for Parts<'_> {
+    type Item = Part;
+
+    fn next(&mut self) -> Option<Part> {
+        if !std::mem::take(&mut self.more) {
+            return None;
+        }
+        let cursor = &mut self.cursor;
+        let flags = cursor.read_u16()?;
+        let glyph = cursor.read_u16()?;
+        let (lengths, points) = if (flags & ARG_1_AND_2_ARE_WORDS) != 0 {
+            let (a1, a2) = (cursor.read_u16()?, cursor.read_u16()?);
+            ([a1 as i16 as i32, a2 as i16 as i32], [a1 as usize, a2 as usize])
+        } else {
+            let (a1, a2) = (cursor.read_u8()?, cursor.read_u8()?);
+            ([a1 as i8 as i32, a2 as i8 as i32], [a1 as usize, a2 as usize])
+        };
+
+        let (mut a, mut b, mut c, mut d) = (1.0f64, 0.0f64, 0.0f64, 1.0f64);
+        if (flags & WE_HAVE_A_SCALE) != 0 {
+            let sf = f2dot14_to_f64(cursor.read_i16()?);
+            a = sf;
+            d = sf;
+        } else if (flags & WE_HAVE_AN_X_AND_Y_SCALE) != 0 {
+            let (sx, sy) = (cursor.read_i16()?, cursor.read_i16()?);
+            a = f2dot14_to_f64(sx);
+            d = f2dot14_to_f64(sy);
+        } else if (flags & WE_HAVE_A_TWO_BY_TWO) != 0 {
+            let (xscale, scale01, scale10, yscale) =
+                (cursor.read_i16()?, cursor.read_i16()?, cursor.read_i16()?, cursor.read_i16()?);
+            a = f2dot14_to_f64(xscale);
+            b = f2dot14_to_f64(scale01);
+            c = f2dot14_to_f64(scale10);
+            d = f2dot14_to_f64(yscale);
+        }
+        self.more = (flags & MORE_COMPONENTS) != 0;
+        self.whole = !self.more;
+        Some(Part { flags, glyph, lengths, points, by: [a, b, c, d] })
+    }
+}
+
 fn decode_composite_glyph(
     glyf: &[u8],
     loca: &[u8],
     fmt: LocaFormat,
     num_glyphs: u16,
     slice: &[u8],
-    fit: Option<&Fit>,
     out: &mut GlyphBuilder,
     budget: &mut OutlineBudget,
 ) {
-    let mut cursor = Cursor::with_offset(slice, 10);
+    let mut parts = Parts::new(slice);
 
     loop {
         if budget.components_left == 0 {
             break;
         }
-        let Some(flags) = cursor.read_u16() else {
-            break;
-        };
-        let Some(comp_gid) = cursor.read_u16() else {
+        let Some(part) = parts.next() else {
             break;
         };
         budget.components_left -= 1;
-
-        let args_are_words = (flags & ARG_1_AND_2_ARE_WORDS) != 0;
-        let args_are_xy = (flags & ARGS_ARE_XY_VALUES) != 0;
-
-        let (arg1_i, arg2_i, arg1_u, arg2_u) = if args_are_words {
-            let (Some(a1), Some(a2)) = (cursor.read_u16(), cursor.read_u16()) else {
-                break;
-            };
-            (a1 as i16 as i32, a2 as i16 as i32, a1 as usize, a2 as usize)
-        } else {
-            let (Some(a1), Some(a2)) = (cursor.read_u8(), cursor.read_u8()) else {
-                break;
-            };
-            (a1 as i8 as i32, a2 as i8 as i32, a1 as usize, a2 as usize)
-        };
-
-        let (mut a, mut b, mut c, mut d) = (1.0f64, 0.0f64, 0.0f64, 1.0f64);
-        if (flags & WE_HAVE_A_SCALE) != 0 {
-            let Some(s) = cursor.read_i16() else { break };
-            let sf = f2dot14_to_f64(s);
-            a = sf;
-            d = sf;
-        } else if (flags & WE_HAVE_AN_X_AND_Y_SCALE) != 0 {
-            let (Some(sx), Some(sy)) = (cursor.read_i16(), cursor.read_i16()) else {
-                break;
-            };
-            a = f2dot14_to_f64(sx);
-            d = f2dot14_to_f64(sy);
-        } else if (flags & WE_HAVE_A_TWO_BY_TWO) != 0 {
-            let (Some(xscale), Some(scale01), Some(scale10), Some(yscale)) = (
-                cursor.read_i16(),
-                cursor.read_i16(),
-                cursor.read_i16(),
-                cursor.read_i16(),
-            ) else {
-                break;
-            };
-            a = f2dot14_to_f64(xscale);
-            b = f2dot14_to_f64(scale01);
-            c = f2dot14_to_f64(scale10);
-            d = f2dot14_to_f64(yscale);
-        }
+        out.programmed |= (part.flags & WE_HAVE_INSTRUCTIONS) != 0;
+        let [a, b, c, d] = part.by;
 
         // Collect the component into its own local builder so nested point-matching
         // indices are resolved relative to that component's own point stream.
         let mut child = GlyphBuilder::default();
-        collect_glyph(glyf, loca, fmt, num_glyphs, comp_gid, fit, &mut child, budget);
-        if (flags & USE_MY_METRICS) != 0 {
-            out.phantom = child.phantom;
-        }
+        collect_glyph(glyf, loca, fmt, num_glyphs, part.glyph, &mut child, budget);
+        out.programmed |= child.programmed;
 
         if !child.points.is_empty() {
             // Apply linear 2x2 transform: [x', y'] = [a*x + c*y, b*x + d*y].
@@ -568,23 +552,10 @@ fn decode_composite_glyph(
             }
 
             // Compute translation: either XY offset (scaled or unscaled) or anchor point match.
-            let (tx, ty) = if args_are_xy {
-                let dx = f64::from(arg1_i);
-                let dy = f64::from(arg2_i);
-                let scaled = (flags & SCALED_COMPONENT_OFFSET) != 0
-                    && (flags & UNSCALED_COMPONENT_OFFSET) == 0;
-                if scaled {
-                    (a * dx + c * dy, b * dx + d * dy)
-                } else {
-                    (dx, dy)
-                }
-            } else if let (Some(parent_pt), Some(child_pt)) =
-                (out.points.get(arg1_u), child.points.get(arg2_u))
-            {
-                (parent_pt.x - child_pt.x, parent_pt.y - child_pt.y)
-            } else {
-                (0.0, 0.0)
-            };
+            let (tx, ty) = part.offset(
+                out.points.get(part.points[0]).map(|p| (p.x, p.y)),
+                child.points.get(part.points[1]).map(|p| (p.x, p.y)),
+            );
 
             let base = out.points.len();
             out.points.reserve(child.points.len());
@@ -598,19 +569,10 @@ fn decode_composite_glyph(
                 out.contour_ends.push(base + end);
             }
         }
-
-        if (flags & MORE_COMPONENTS) == 0 {
-            if let (Some(fit), true) = (fit, (flags & WE_HAVE_INSTRUCTIONS) != 0) {
-                let len = usize::from(cursor.read_u16().unwrap_or(0));
-                let at = slice.len() - cursor.remaining();
-                fit.run(slice.get(at..at + len).unwrap_or(&[]), out, budget);
-            }
-            break;
-        }
     }
 }
 
-fn emit_outline(builder: &GlyphBuilder, sink: &mut dyn OutlineSink) -> bool {
+pub(crate) fn emit_outline(builder: &GlyphBuilder, sink: &mut dyn OutlineSink) -> bool {
     let mut emitted_any = false;
     let mut start_idx = 0usize;
 

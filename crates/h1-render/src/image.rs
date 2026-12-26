@@ -1,18 +1,20 @@
 //! Images. The samples come from h1-image already averaged over the pixels they cover; here they are
 //! placed on the page: upright ones pixel by pixel, the rest through a texture.
 
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use h1_core::geom::{IRect, Matrix, Rect};
-use h1_core::object::{Dict, Name, Object, Stream};
+use h1_core::object::{Dict, Object, Stream};
 use h1_core::path::Path;
 use h1_core::raster::FillRule;
-use h1_core::sys::{SharedMut, pool};
-use h1_image::{Image, Lazy};
+use h1_image::{Image, Rows, Straight};
 
-use super::{Cat, Form, Interp, Pattern, Res};
+use super::Interp;
 use crate::canvas::{Paint, Shader, Source};
 use crate::content::ContentLexer;
+use crate::tape::BAND_VALUES;
 use crate::tex::{LayerShader, OPAQUE, Tex};
 
 /// Images remembered between uses.
@@ -22,188 +24,9 @@ const MAX_TEXELS: f64 = 4_194_304.0;
 /// A slant below this many pixels across the whole image counts as none.
 const UPRIGHT: f64 = 1e-3;
 
-/// Pixels from which an image is not worked out before it is painted.
-const LAZY: u64 = 1 << 14;
-
-/// An upright image over the pixels of `rect`, made row by row by whoever paints it.
-struct LazyShader {
-    rect: IRect,
-    rows: Lazy,
-    /// Whether columns, and rows, run backwards.
-    mirror: [bool; 2],
-}
-
-impl Shader for LazyShader {
-    fn holds(&self, note: &mut dyn FnMut(usize, usize)) {
-        let (id, bytes) = self.rows.holds();
-        note(id, bytes);
-    }
-
-    fn hides(&self, r: IRect) -> bool {
-        let (x, y) = self.rows.solid();
-        let (w, h) = self.rows.size();
-        let turn = |s: std::ops::Range<usize>, n: usize, back: bool| if back { n - s.end..n - s.start } else { s };
-        let (x, y) = (turn(x, w, self.mirror[0]), turn(y, h, self.mirror[1]));
-        let o = &self.rect;
-        !r.is_empty()
-            && r.x0 >= o.x0 + x.start as i32
-            && r.y0 >= o.y0 + y.start as i32
-            && r.x1 <= o.x0 + x.end as i32
-            && r.y1 <= o.y0 + y.end as i32
-    }
-
-    fn row(&self, y: i32, x0: i32, out: &mut [f32]) {
-        let r = &self.rect;
-        let n = (out.len() / 4) as i32;
-        let (a, b) = (x0.max(r.x0), (x0 + n).min(r.x1));
-        if y < r.y0 || y >= r.y1 || a >= b {
-            out.fill(0.0);
-            return;
-        }
-        let (head, tail) = ((a - x0) as usize * 4, (b - x0) as usize * 4);
-        out[..head].fill(0.0);
-        out[tail..].fill(0.0);
-        let j = (y - r.y0) as usize;
-        let j = if self.mirror[1] { self.rows.size().1 - 1 - j } else { j };
-        let (from, to) = ((a - r.x0) as usize, (b - r.x0) as usize);
-        self.rows.row(j, |px| {
-            let out = &mut out[head..tail];
-            if self.mirror[0] {
-                let w = px.len() / 4;
-                let back = px[(w - to) * 4..(w - from) * 4].as_chunks::<4>().0.iter().rev();
-                for (o, p) in out.as_chunks_mut::<4>().0.iter_mut().zip(back) {
-                    *o = *p;
-                }
-            } else {
-                out.copy_from_slice(&px[from * 4..to * 4]);
-            }
-        });
-    }
-}
-
-/// All the rows of an image.
-fn all_rows(rows: &Lazy) -> Vec<f32> {
-    let (w, h) = rows.size();
-    let mut px = vec![0.0f32; w * h * 4];
-    let out = SharedMut::new(&mut px[..]);
-    let bands = h.min(4 * pool().threads());
-    pool().run(bands, |b| {
-        for j in b * h / bands..(b + 1) * h / bands {
-            // SAFETY: no two bands have a row in common.
-            let row = unsafe { &mut out.get()[j * w * 4..(j + 1) * w * 4] };
-            rows.row(j, |px| row.copy_from_slice(px));
-        }
-    });
-    px
-}
-
-/// An image on its side: the rows of the page are its columns.
-struct Sideways {
-    rect: IRect,
-    /// The pixels by rows of the image: as many in each as `rect` has rows.
-    px: Vec<f32>,
-    /// Whether they come times their opacity.
-    premul: bool,
-    /// Whether columns, and rows, of the page run backwards.
-    mirror: [bool; 2],
-    /// Nothing is seen through any of them.
-    opaque: OnceLock<bool>,
-}
-
-impl Shader for Sideways {
-    fn holds(&self, note: &mut dyn FnMut(usize, usize)) {
-        note(self.px.as_ptr() as usize, std::mem::size_of_val(&self.px[..]));
-    }
-
-    fn hides(&self, r: IRect) -> bool {
-        !r.is_empty() && r.intersect(&self.rect) == r && *self.opaque.get_or_init(|| self.px.as_chunks::<4>().0.iter().all(|p| p[3] >= OPAQUE))
-    }
-
-    fn row(&self, y: i32, x0: i32, out: &mut [f32]) {
-        let r = &self.rect;
-        out.fill(0.0);
-        let (a, b) = (x0.max(r.x0), (x0 + (out.len() / 4) as i32).min(r.x1));
-        if y < r.y0 || y >= r.y1 || a >= b {
-            return;
-        }
-        let (w, h) = (r.width() as usize, r.height() as usize);
-        let at = (y - r.y0) as usize;
-        let at = if self.mirror[1] { h - 1 - at } else { at };
-        let px = self.px.as_chunks::<4>().0;
-        let from = (a - r.x0) as usize;
-        for (k, o) in out.as_chunks_mut::<4>().0[(a - x0) as usize..(b - x0) as usize].iter_mut().enumerate() {
-            let line = if self.mirror[0] { w - 1 - from - k } else { from + k };
-            let p = px[line * h + at];
-            *o = if !self.premul {
-                p
-            } else if p[3] > 1e-6 {
-                let k = 1.0 / p[3];
-                [(p[0] * k).min(1.0), (p[1] * k).min(1.0), (p[2] * k).min(1.0), p[3].min(1.0)]
-            } else {
-                [0.0; 4]
-            };
-        }
-    }
-}
-
-/// The texels of a turned image: premultiplied, as they are, or summed for boxes that take many.
-enum Texels {
-    Plain { px: Vec<f32>, w: usize, h: usize },
-    Sums(Tex),
-}
-
-/// Half a box, in texels, up to which its texels are added up one by one.
-const SMALL_BOX: f64 = 4.0;
-
-impl Texels {
-    fn size(&self) -> (f64, f64) {
-        match self {
-            Texels::Plain { w, h, .. } => (*w as f64, *h as f64),
-            Texels::Sums(t) => (t.w as f64, t.h as f64),
-        }
-    }
-
-    fn bytes(&self) -> usize {
-        match self {
-            Texels::Plain { px, .. } => std::mem::size_of_val(&px[..]),
-            Texels::Sums(t) => t.bytes(),
-        }
-    }
-
-    /// Mean premultiplied colour of a box, not empty, that lies within the texture.
-    #[inline]
-    fn mean(&self, u: (f64, f64), v: (f64, f64)) -> [f32; 4] {
-        let (px, w, h) = match self {
-            Texels::Plain { px, w, h } => (px.as_chunks::<4>().0, *w, *h),
-            Texels::Sums(t) => return t.mean(u.0, v.0, u.1, v.1),
-        };
-        // From the first texel, how much of each: what is left of a texel after its near side, less
-        // what lies beyond the far side of the box.
-        let (i0, j0) = ((u.0 as usize).min(w - 1), (v.0 as usize).min(h - 1));
-        let (i1, j1) = ((u.1.ceil() as usize).clamp(i0 + 1, w), (v.1.ceil() as usize).clamp(j0 + 1, h));
-        let part = |k: usize, s: (f64, f64)| (((k + 1) as f64).min(s.1) - (k as f64).max(s.0)) as f32;
-        let mut sum = [0.0f32; 4];
-        for j in j0..j1 {
-            let mut line = [0.0f32; 4];
-            for (i, p) in (i0..).zip(&px[j * w + i0..j * w + i1]) {
-                let k = part(i, u);
-                for c in 0..4 {
-                    line[c] += k * p[c];
-                }
-            }
-            let k = part(j, v);
-            for c in 0..4 {
-                sum[c] += k * line[c];
-            }
-        }
-        let k = (1.0 / ((u.1 - u.0) * (v.1 - v.0))) as f32;
-        sum.map(|s| (s * k).max(0.0))
-    }
-}
-
 /// A texture seen through an affine map; boxes are cut to the texture, so its border does not fade.
 struct TexView {
-    tex: Texels,
+    tex: Tex,
     /// Device space to texel space.
     inv: Matrix,
     hu: f64,
@@ -211,8 +34,7 @@ struct TexView {
 }
 
 impl TexView {
-    /// Of `w` × `h` premultiplied texels.
-    fn new(px: Vec<f32>, w: usize, h: usize, inv: Matrix) -> TexView {
+    fn new(tex: Tex, inv: Matrix) -> TexView {
         // A pixel becomes a parallelogram; a box of its area and proportions stands in for it.
         let mut hu = 0.5 * (inv.a.abs() + inv.c.abs());
         let mut hv = 0.5 * (inv.b.abs() + inv.d.abs());
@@ -223,8 +45,6 @@ impl TexView {
             hu *= s;
             hv *= s;
         }
-        let small = hu <= SMALL_BOX && hv <= SMALL_BOX && w > 0 && h > 0;
-        let tex = if small { Texels::Plain { px, w, h } } else { Texels::Sums(Tex::new(&px, w, h, false)) };
         TexView { tex, inv, hu: hu.max(1e-3), hv: hv.max(1e-3) }
     }
 }
@@ -246,7 +66,7 @@ impl Shader for TexView {
 
     fn row(&self, y: i32, x0: i32, out: &mut [f32]) {
         let m = &self.inv;
-        let (w, h) = self.tex.size();
+        let (w, h) = (self.tex.w as f64, self.tex.h as f64);
         let fy = y as f64 + 0.5;
         for (i, o) in out.chunks_exact_mut(4).enumerate() {
             let fx = (x0 + i as i32) as f64 + 0.5;
@@ -256,7 +76,9 @@ impl Shader for TexView {
                 o.fill(0.0);
                 continue;
             }
-            let c = self.tex.mean(cut(u - self.hu, u + self.hu, w, 2e-3), cut(v - self.hv, v + self.hv, h, 2e-3));
+            let (u0, u1) = cut(u - self.hu, u + self.hu, w, 2e-3);
+            let (v0, v1) = cut(v - self.hv, v + self.hv, h, 2e-3);
+            let c = self.tex.mean(u0, v0, u1, v1);
             if c[3] > 1e-6 {
                 let k = 1.0 / c[3];
                 o[0] = (c[0] * k).min(1.0);
@@ -267,6 +89,144 @@ impl Shader for TexView {
                 o.fill(0.0);
             }
         }
+    }
+}
+
+/// An image whose rows run along those of the device, drawn from its samples as its rows are asked
+/// for, a few at a time: its pixels are never all held, and they are those of a [`LayerShader`] made
+/// of the whole of it.
+struct ImageRows {
+    rect: IRect,
+    rows: Rows,
+    /// Whether its columns run from the right of the device to the left, and whether its rows run
+    /// from the bottom up: the rows that are drawn are then put the other way round.
+    back: (bool, bool),
+    /// What tells it from every other there has been.
+    id: u64,
+    /// As that of a [`LayerShader`].
+    solid: OnceLock<IRect>,
+}
+
+/// The rows of an image that a thread made last: those of the band that it is painting.
+#[derive(Default)]
+struct Kept {
+    /// Whose they are; nobody's at zero.
+    id: u64,
+    y0: i32,
+    y1: i32,
+    px: Vec<f32>,
+}
+
+thread_local! {
+    static KEPT: RefCell<Kept> = RefCell::new(Kept::default());
+}
+
+/// Images drawn by rows so far.
+static DRAWN: AtomicU64 = AtomicU64::new(0);
+
+impl ImageRows {
+    fn new(rect: IRect, rows: Rows, back: (bool, bool)) -> ImageRows {
+        ImageRows { rect, rows, back, id: DRAWN.fetch_add(1, Ordering::Relaxed) + 1, solid: OnceLock::new() }
+    }
+
+    /// The part of `rect` left when the rows and columns at its edges that let something be seen
+    /// through them are taken away.
+    fn solid(&self) -> IRect {
+        *self.solid.get_or_init(|| {
+            let r = self.rect;
+            let (across, down) = self.rows.covers();
+            let (w, h) = (across.len(), down.len());
+            if w == 0 || h == 0 {
+                return IRect::EMPTY;
+            }
+            let hides = |x: usize, y: usize| (across[x] * down[y]) as f32 >= OPAQUE;
+            let (mx, my) = (w / 2, h / 2);
+            let (Some(x0), Some(y0)) = ((0..w).find(|&x| hides(x, my)), (0..h).find(|&y| hides(mx, y))) else {
+                return IRect::EMPTY;
+            };
+            let x1 = (x0..w).rev().find(|&x| hides(x, my)).map_or(x0, |x| x + 1);
+            let y1 = (y0..h).rev().find(|&y| hides(mx, y)).map_or(y0, |y| y + 1);
+            // The opacity of a pixel is that of its column times that of its row: where the least
+            // of the ones and the least of the others make a pixel that hides, every pixel does.
+            let least = |v: &[f64]| v.iter().copied().fold(f64::INFINITY, f64::min);
+            if ((least(&across[x0..x1]) * least(&down[y0..y1])) as f32) < OPAQUE {
+                return IRect::EMPTY;
+            }
+            // Counted so far as the image has them; on the device from the other end when it is
+            // the other way round.
+            let (x0, x1) = if self.back.0 { (w - x1, w - x0) } else { (x0, x1) };
+            let (y0, y1) = if self.back.1 { (h - y1, h - y0) } else { (y0, y1) };
+            IRect { x0: r.x0 + x0 as i32, y0: r.y0 + y0 as i32, x1: r.x0 + x1 as i32, y1: r.y0 + y1 as i32 }
+        })
+    }
+}
+
+impl Shader for ImageRows {
+    fn holds(&self, note: &mut dyn FnMut(usize, usize)) {
+        let (id, bytes) = self.rows.held();
+        note(id, bytes);
+    }
+
+    fn hides(&self, r: IRect) -> bool {
+        let s = self.solid();
+        !r.is_empty() && r.x0 >= s.x0 && r.y0 >= s.y0 && r.x1 <= s.x1 && r.y1 <= s.y1
+    }
+
+    fn light(&self) -> bool {
+        true
+    }
+
+    fn show(&self, y: i32, x0: i32, n: usize, until: i32, with: &mut dyn FnMut(&[f32])) -> bool {
+        let r = &self.rect;
+        if y < r.y0 || y >= r.y1 || x0 < r.x0 || n > (r.x1 - x0).max(0) as usize {
+            return false;
+        }
+        let w = r.width() as usize;
+        KEPT.with(|k| {
+            let k = &mut *k.borrow_mut();
+            if k.id != self.id || y < k.y0 || y >= k.y1 {
+                // The rows that are to be asked for, and no more of them than a band of the tape has.
+                let most = (BAND_VALUES as usize / (4 * w)).max(1) as i32;
+                let end = until.min(r.y1).min(y.saturating_add(most)).max(y + 1);
+                k.id = 0;
+                k.px.resize((end - y) as usize * w * 4, 0.0);
+                let (a, b) = ((y - r.y0) as usize, (end - r.y0) as usize);
+                let h = r.height() as usize;
+                self.rows.draw(if self.back.1 { h - b..h - a } else { a..b }, &mut k.px);
+                match self.back {
+                    (false, false) => {}
+                    // Every pixel the other way round is both at once.
+                    (true, true) => k.px.as_chunks_mut::<4>().0.reverse(),
+                    (true, false) => k.px.chunks_exact_mut(w * 4).for_each(|row| row.as_chunks_mut::<4>().0.reverse()),
+                    (false, true) => {
+                        let n = b - a;
+                        for i in 0..n / 2 {
+                            let (head, tail) = k.px.split_at_mut((n - 1 - i) * w * 4);
+                            head[i * w * 4..][..w * 4].swap_with_slice(&mut tail[..w * 4]);
+                        }
+                    }
+                }
+                (k.id, k.y0, k.y1) = (self.id, y, end);
+            }
+            let at = ((y - k.y0) as usize * w + (x0 - r.x0) as usize) * 4;
+            with(&k.px[at..at + n * 4]);
+        });
+        true
+    }
+
+    fn row(&self, y: i32, x0: i32, out: &mut [f32]) {
+        let r = &self.rect;
+        let n = out.len() / 4;
+        let (a, b) = (x0.max(r.x0), x0.saturating_add(n as i32).min(r.x1));
+        if y < r.y0 || y >= r.y1 || a >= b {
+            out.fill(0.0);
+            return;
+        }
+        let (from, to) = ((a - x0) as usize * 4, (b - x0) as usize * 4);
+        out[..from].fill(0.0);
+        out[to..].fill(0.0);
+        let mid = &mut out[from..to];
+        self.show(y, a, (b - a) as usize, i32::MAX, &mut |src| mid.copy_from_slice(src));
     }
 }
 
@@ -290,36 +250,6 @@ impl Shader for Through {
             o[3] *= s[3];
         }
     }
-}
-
-/// Most images decoded, and most forms looked into for them, before the page is run; and how deep.
-const MOST_AHEAD: usize = 64;
-const DEEP_AHEAD: u32 = 6;
-
-/// The names that `content` gives right before the operator `op`, each once.
-fn names_before(content: &[u8], op: &[u8]) -> Vec<Name> {
-    let space = |b: &u8| matches!(b, 0 | 9 | 10 | 12 | 13 | 32);
-    let mut names: Vec<Name> = Vec::new();
-    let mut at = 1;
-    while let Some(k) = content.get(at..).and_then(|rest| rest.windows(op.len()).position(|w| w == op)) {
-        let here = at + k;
-        at = here + op.len();
-        if content.get(at).is_some_and(|b| !space(b)) {
-            continue;
-        }
-        let before = &content[here.saturating_sub(128)..here];
-        let Some(end) = before.iter().rposition(|b| !space(b)) else { continue };
-        let Some(slash) = before[..=end].iter().rposition(|&b| b == b'/') else { continue };
-        let name = &before[slash + 1..=end];
-        if name.is_empty() || name.iter().any(|b| space(b) || *b == b'#') || names.iter().any(|n| n.as_bytes() == name) {
-            continue;
-        }
-        names.push(Name::new(name));
-        if names.len() == MOST_AHEAD {
-            break;
-        }
-    }
-    names
 }
 
 /// Bytes of an inline image without filters, from its dictionary alone.
@@ -352,88 +282,29 @@ fn inline_len(d: &Dict) -> Option<usize> {
 }
 
 impl Interp<'_> {
-    /// The images that running `content` is likely to draw, with those of the forms, patterns and soft
-    /// masks it names. It need not be exact: one that is missed is decoded when its turn comes.
-    pub(super) fn images_in(&mut self, content: &[u8]) -> Vec<Arc<Image>> {
-        let mut seen = Vec::new();
-        let mut found = Vec::new();
-        self.look_for_images(content, 0, &mut seen, &mut found);
-        found
-    }
-
-    fn look_for_images(&mut self, content: &[u8], depth: u32, seen: &mut Vec<usize>, found: &mut Vec<Arc<Image>>) {
-        let mut forms: Vec<Arc<Form>> = Vec::new();
-        for (op, cat) in [(&b"Do"[..], Cat::XObject), (b"gs", Cat::ExtGState), (b"scn", Cat::Pattern)] {
-            let Some(names) = self.res.as_ref().and_then(|r| self.doc.key_dict(r, cat.key())) else { continue };
-            for name in names_before(content, op).iter().filter(|n| names.contains(n.as_bytes())) {
-                match self.lookup(cat, name) {
-                    Res::Image(s) if s.dict.get(b"OC").is_none() => {
-                        if let Some(i) = self.image(&s)
-                            && !found.iter().any(|f| Arc::ptr_eq(f, &i))
-                        {
-                            found.push(i);
-                        }
-                    }
-                    Res::Form(f) if f.oc.is_none() => forms.push(f),
-                    Res::ExtG(g) => forms.extend(g.smask.iter().flatten().map(|m| m.form.clone())),
-                    Res::Pattern(p) => {
-                        if let Pattern::Tiling(t) = &*p {
-                            forms.push(t.form.clone());
-                        }
-                    }
-                    _ => {}
-                }
-                if found.len() >= MOST_AHEAD {
-                    return;
-                }
-            }
-        }
-        for f in forms {
-            if depth >= DEEP_AHEAD || seen.len() >= MOST_AHEAD || seen.contains(&f.key) {
-                continue;
-            }
-            seen.push(f.key);
-            let res = f.resources.clone().or_else(|| self.res.clone());
-            let outer = std::mem::replace(&mut self.res, res);
-            self.look_for_images(&f.content, depth + 1, seen, found);
-            self.res = outer;
-        }
-    }
-
-    /// The image of a stream, remembered.
-    pub(super) fn image(&mut self, s: &Arc<Stream>) -> Option<Arc<Image>> {
-        if s.id.num == 0 {
-            return Image::load(self.doc, s, self.res.as_deref()).map(Arc::new);
-        }
-        if let Some(i) = self.cache.images.get(&s.id) {
-            return i.clone();
-        }
-        let i = Image::load(self.doc, s, self.res.as_deref()).map(Arc::new);
-        if self.cache.images.len() >= MAX_IMAGES {
-            self.cache.images.clear();
-        }
-        self.cache.images.insert(s.id, i.clone());
-        i
-    }
-
     pub(super) fn do_image(&mut self, s: &Arc<Stream>) {
         if self.hidden() {
             return;
         }
-        if let Some(img) = self.image(s) {
+        let known = if s.id.num != 0 { self.cache.image(&s.id) } else { None };
+        let img = match known {
+            Some(i) => i,
+            None => {
+                let i = Image::load(self.doc, s, self.res.as_deref()).map(Arc::new);
+                if s.id.num != 0 {
+                    self.cache.keep_image(s.id, i.clone(), MAX_IMAGES);
+                }
+                i
+            }
+        };
+        if let Some(img) = img {
             self.paint_image(&img);
+            if s.id.num != 0 {
+                self.cache.weigh_image(&s.id, img.kept());
+            }
+            // Its samples are made as it is painted, and one whose time ran out meanwhile is not.
+            self.clock();
         }
-    }
-
-    /// The pixels of `region` that an upright image placed by `ctm` gives.
-    pub(super) fn image_rows(&mut self, img: &Image, ctm: &Matrix, region: IRect) -> Option<Arc<dyn Shader>> {
-        let (iw, ih) = (img.width as f64, img.height as f64);
-        let m = Matrix::new(1.0 / iw, 0.0, 0.0, -1.0 / ih, 0.0, 1.0).then(ctm);
-        let across = m.b.abs() * iw < UPRIGHT && m.c.abs() * ih < UPRIGHT && m.a != 0.0 && m.d != 0.0;
-        if !across || !m.is_finite() || img.width == 0 || img.height == 0 || img.is_mask {
-            return None;
-        }
-        self.image_upright(img, &m, region, false)
     }
 
     pub(super) fn do_inline_image(&mut self, dict: Dict, lx: &mut ContentLexer<'_>) {
@@ -443,11 +314,12 @@ impl Interp<'_> {
         }
         if let Some(img) = Image::load_inline(self.doc, &dict, data, self.res.as_deref()) {
             self.paint_image(&img);
+            self.clock();
         }
     }
 
     fn paint_image(&mut self, img: &Image) {
-        let _p = h1_core::prof!("image.paint");
+        let _p = h1_core::prof!("image");
         self.clock();
         if img.width == 0 || img.height == 0 {
             return;
@@ -546,35 +418,29 @@ impl Interp<'_> {
         let (w, h) = (region.width() as u32, region.height() as u32);
         let fill = self.t.gs.fill.rgb;
         let (src, pw, ph) = if turned { ([ya, xa, yb, xb], h, w) } else { ([xa, ya, xb, yb], w, h) };
-        // Unless it is small, its rows wait for whoever paints them.
-        if !turned
-            && w as u64 * h as u64 >= LAZY
-            && let Some(rows) = img.lazy(self.doc, src, pw, ph, fill, self.deadline)
-        {
-            return Some(Arc::new(LazyShader { rect: region, rows, mirror: [kx < 0.0, ky < 0.0] }));
-        }
-        if turned {
-            // Its pixels as the image has them, for whoever paints to pick from.
-            let (px, premul) = match img.lazy(self.doc, src, pw, ph, fill, self.deadline) {
-                Some(rows) => (all_rows(&rows), false),
-                None => (img.render(self.doc, src, pw, ph, fill, self.deadline)?.data, true),
-            };
-            return Some(Arc::new(Sideways { rect: region, px, premul, mirror: [kx < 0.0, ky < 0.0], opaque: OnceLock::new() }));
-        }
-        let (w, h) = (w as usize, h as usize);
-        let mut data = img.render(self.doc, src, pw, ph, fill, self.deadline)?.data;
-        if ky < 0.0 {
-            let (top, end) = data.split_at_mut(h / 2 * w * 4);
-            for (a, b) in top.chunks_exact_mut(w * 4).zip(end.chunks_exact_mut(w * 4).rev()) {
-                a.swap_with_slice(b);
+        // The pixels of one whose rows are rows of the device can be made as they are asked for,
+        // whichever way they run.
+        let by_rows = !turned;
+        let pm = match img.render_straight(self.doc, src, pw, ph, fill, by_rows, self.deadline)? {
+            Straight::Rows(rows) => return Some(Arc::new(ImageRows::new(region, rows, (kx < 0.0, ky < 0.0)))),
+            Straight::Pixels(pm) => pm,
+        };
+        let (w, h, pw, ph) = (w as usize, h as usize, pw as usize, ph as usize);
+        let mut data = pm.data;
+        if turned || kx < 0.0 || ky < 0.0 {
+            let mut out = vec![0.0f32; w * h * 4];
+            for y in 0..h {
+                let sy = if ky < 0.0 { h - 1 - y } else { y };
+                for x in 0..w {
+                    let sx = if kx < 0.0 { w - 1 - x } else { x };
+                    let from = if turned { (sx * pw + sy) * 4 } else { (sy * pw + sx) * 4 };
+                    out[(y * w + x) * 4..][..4].copy_from_slice(&data[from..from + 4]);
+                }
             }
+            data = out;
         }
-        if kx < 0.0 {
-            for row in data.chunks_exact_mut(w * 4) {
-                row.as_chunks_mut::<4>().0.reverse();
-            }
-        }
-        Some(Arc::new(LayerShader::from_premul(region, data)))
+        let _ = ph;
+        Some(Arc::new(LayerShader::new(region, data)))
     }
 
     /// An image at any angle: the part of it that shows, as a texture at about the resolution of the
@@ -598,7 +464,8 @@ impl Interp<'_> {
         }
         let fill = self.t.gs.fill.rgb;
         let pm = img.render(self.doc, [src.x0, src.y0, src.x1, src.y1], tw as u32, th as u32, fill, self.deadline)?;
+        let tex = Tex::new(&pm.data, tw as usize, th as usize, false);
         let to_tex = Matrix::translate(-src.x0, -src.y0).then(&Matrix::scale(tw / src.width(), th / src.height()));
-        Some(TexView::new(pm.data, tw as usize, th as usize, inv.then(&to_tex)))
+        Some(TexView::new(tex, inv.then(&to_tex)))
     }
 }

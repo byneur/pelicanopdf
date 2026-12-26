@@ -1105,7 +1105,7 @@ fn compare_samples(streams: &[(String, Vec<u8>)], flat: &Flat, tol: f64) {
 
 #[test]
 fn jpeg() {
-    let limits = h1_jpeg::Limits { max_pixels: 1 << 20, max_alloc_bytes: 1 << 24 };
+    let limits = h1_jpeg::Limits { max_pixels: 1 << 20, max_alloc_bytes: 1 << 24, until: None };
     let rgb = sample!("h1-jpeg", "rgb_444.jpg").to_vec();
     let grey = sample!("h1-jpeg", "gray.jpg").to_vec();
     let ycck = sample!("h1-jpeg", "adobe_ycck.jpg").to_vec();
@@ -1132,7 +1132,7 @@ fn jpeg() {
 
 #[test]
 fn jpeg_2000() {
-    let limits = h1_jpx::Limits { max_pixels: 1 << 20, max_alloc_bytes: 1 << 26 };
+    let limits = h1_jpx::Limits { max_pixels: 1 << 20, max_alloc_bytes: 1 << 26, until: None };
     let decode = |d: &[u8]| h1_jpx::decode(d, 0, &limits).unwrap();
     // The colour space may be missing, and then it is that of the codestream.
     for (data, cs) in [
@@ -1328,64 +1328,54 @@ fn jbig2() {
     }
 }
 
-/// Rows made on demand are those of `render`, whatever the samples are like, in any order, and with
-/// those of other images in between: a thread keeps its buffers from one to the next.
+/// An image kept to draw its pixels as they are asked for gives, whichever rows are asked for and
+/// however many at a time, those of all its pixels drawn at once, value for value; and the opacity
+/// of each is that of its column times that of its row.
 #[test]
-fn rows_on_demand() {
-    let mut rng = Rng(77);
-    let tint = "[/Separation/Spot/DeviceCMYK<</FunctionType 2/Domain[0 1]/C0[0 0 0 0]/C1[0.1 0.8 0.5 0.2]/N 1.5>>]";
-    let spaces: [(&str, usize, &str); 10] = [
-        ("/DeviceGray", 1, ""),
-        ("/DeviceGray", 1, "/Decode[1 0]"),
-        ("/DeviceRGB", 3, ""),
-        ("/DeviceRGB", 3, "/Decode[1 0 0 1 0.2 0.7]"),
-        ("/DeviceCMYK", 4, ""),
-        ("/DeviceCMYK", 4, "/Decode[1 0 1 0 1 0 1 0]"),
-        (tint, 1, ""),
-        ("[/Indexed/DeviceRGB 1<ff8000003060>]", 1, "/Decode[0 1]"),
-        ("[/Lab<</WhitePoint[0.95 1 1.09]>>]", 3, ""),
-        ("/DeviceRGB", 3, "/Decode[0 1 0 1 1 0]"),
-    ];
-    for round in 0..60 {
-        let mut streams = Vec::new();
-        for (cs, nc, more) in &spaces {
-            let bpc = [1, 2, 4, 8, 8, 16][rng.below(6)];
-            // Few samples, or enough to be added up whole rows at a time, past what 16 bits hold.
-            let (w, h) = if round % 10 == 0 { (1 + rng.below(9), 300 + rng.below(400)) } else { (1 + rng.below(40), 1 + rng.below(40)) };
-            // Few different values, for what is remembered of one image to be asked for by another.
-            let data = (0..(w * nc * bpc).div_ceil(8) * h).map(|_| [0, 0x55, 0xff, 0x81][rng.below(4)]).collect();
-            streams.push((
-                format!("/Type/XObject/Subtype/Image/Width {w}/Height {h}/BitsPerComponent {bpc}/ColorSpace{cs}{more}"),
-                data,
-            ));
-        }
-        let doc = document(&streams);
-        let mut all = Vec::new();
-        for i in 0..streams.len() {
-            let img = load(&doc, i as u32).unwrap();
-            let r = rng.rect(img.width as usize, img.height as usize);
-            let (w, h) = (1 + rng.below(30) as u32, 1 + rng.below(30) as u32);
-            let fill = [0.2, 0.4, 0.6];
-            let want = img.render(&doc, r, w, h, fill, None).unwrap();
-            if let Some(got) = img.lazy(&doc, r, w, h, fill, None) {
-                all.push((i, got, want));
+fn rows_drawn_as_they_are_asked_for() {
+    let mut rng = Rng(0x0715);
+    let fill = [0.2, 0.4, 0.9];
+    let same = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+    let mut kept = 0;
+    for case in 0..120 {
+        let (iw, ih) = (1 + rng.below(12), 1 + rng.below(12));
+        let (nc, cs) = [(1, "DeviceGray"), (3, "DeviceRGB")][rng.below(2)];
+        let doc = document(&[(format!("/Width {iw}/Height {ih}/BitsPerComponent 8/ColorSpace/{cs}"), rng.bytes(iw * ih * nc))]);
+        let img = load(&doc, 0).unwrap();
+        // Larger and smaller than the image, and across its borders.
+        let (w, h) = (1 + rng.below(iw * 9), 1 + rng.below(ih * 9));
+        let src = rng.rect(iw, ih);
+        let what = format!("{case}: {iw}x{ih} {src:?} {w}x{h}");
+        let Some(Straight::Pixels(whole)) = img.render_straight(&doc, src, w as u32, h as u32, fill, false, None) else { panic!("{what}") };
+        let rows = match img.render_straight(&doc, src, w as u32, h as u32, fill, true, None) {
+            Some(Straight::Rows(rows)) => rows,
+            Some(Straight::Pixels(p)) => {
+                assert!(same(&p.data, &whole.data), "{what}");
+                continue;
             }
+            None => panic!("{what}"),
+        };
+        kept += 1;
+        assert_eq!(rows.size(), (w, h), "{what}");
+        assert!(iw * ih * nc < w * h * 16, "{what}");
+        let draw = |a: usize, b: usize| {
+            let mut out = vec![7.0f32; (b - a) * w * 4];
+            rows.draw(a..b, &mut out);
+            assert!(same(&out, &whole.data[a * w * 4..b * w * 4]), "{what}: rows {a}..{b}");
+        };
+        draw(0, h);
+        for y in (0..h).rev() {
+            draw(y, y + 1);
         }
-        assert!(all.len() > 3, "{} went that way", all.len());
-        for step in 0..400 {
-            let (i, got, want) = &all[rng.below(all.len())];
-            let (w, h) = (want.width as usize, want.height as usize);
-            let j = if step % 2 == 0 { step / 2 % h } else { rng.below(h) };
-            let (cols, rows) = got.solid();
-            got.row(j, |px| {
-                for x in 0..w {
-                    let (a, b) = (&px[x * 4..][..4], &want.data[(j * w + x) * 4..][..4]);
-                    let ctx = || format!("round {round}, {:?}, pixel {x} {j}: {a:?} and {b:?}", streams[*i].0);
-                    assert!((a[3] - b[3]).abs() < 1e-5, "{}", ctx());
-                    assert!((0..3).all(|c| (a[c] * a[3] - b[c]).abs() < 2e-5), "{}", ctx());
-                    assert!(!(cols.contains(&x) && rows.contains(&j)) || b[3] > 0.9999, "{}", ctx());
-                }
-            });
+        for _ in 0..8 {
+            let a = rng.below(h);
+            draw(a, a + 1 + rng.below(h - a));
+        }
+        let (across, down) = rows.covers();
+        assert_eq!((across.len(), down.len()), (w, h), "{what}");
+        for (i, p) in whole.data.chunks_exact(4).enumerate() {
+            assert_eq!(((across[i % w] * down[i / w]) as f32).to_bits(), p[3].to_bits(), "{what}: pixel {i}");
         }
     }
+    assert!(kept > 40, "{kept}");
 }

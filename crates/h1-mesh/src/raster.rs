@@ -141,7 +141,7 @@ impl<'a> Placed<'a> {
     #[inline(always)]
     fn corner(&self, i: usize) -> Option<Corner> {
         let at = i.checked_mul(self.stride)?;
-        let &[x, y] = self.mesh.verts.get(at..at.checked_add(self.stride)?)?.first_chunk()?;
+        let &[x, y] = self.mesh.verts.get(at..at + self.stride)?.first_chunk()?;
         let (x, y, m) = (f64::from(x), f64::from(y), &self.m);
         let (x, y) = (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
         (x.abs() <= MAX_COORDINATE && y.abs() <= MAX_COORDINATE).then_some(Corner { x, y, colour: at + 2 })

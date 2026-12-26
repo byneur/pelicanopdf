@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use h1_core::cov::Span;
 use h1_core::doc::Document;
 use h1_core::geom::{IRect, Matrix, Rect};
 use h1_core::object::{Dict, Name, ObjRef, Object, Stream};
@@ -20,6 +19,7 @@ use crate::content::ContentLexer;
 use crate::function::{Function, MAX_ARITY};
 use crate::shade::{Recent, Shading, keep_few};
 use crate::tex::{LayerShader, Tex, TexShader};
+use crate::tiles::{Cell, Tiles, lay_cell};
 use h1_font::{Font, Glyph};
 
 #[path = "annot.rs"]
@@ -33,19 +33,15 @@ mod formtex;
 #[path = "image.rs"]
 mod image;
 #[path = "lod.rs"]
-mod lod;
-#[path = "lone.rs"]
-mod lone;
+pub(crate) mod lod;
 #[path = "text.rs"]
 mod text;
-pub(crate) use exec::heavy;
+pub(crate) use exec::{WHOLE_MOST, heavy};
 pub use exec::{Feed, Fleet};
 use formtex::FormTex;
 pub use text::{Run, Shown, TextSink, TextState};
 use text::TextObject;
 
-/// Pixels from which a soft mask is painted in bands.
-const MASK_TAPED: i64 = 1 << 15;
 /// Nesting of forms, patterns, masks and glyph procedures.
 pub const MAX_DEPTH: usize = 72;
 /// Saved graphics states; `q` beyond this is counted but not stored.
@@ -54,6 +50,19 @@ const MAX_SAVED: usize = 1 << 18;
 const MAX_RES_CACHE: usize = 1 << 16;
 /// Bytes of decoded form content and textures kept between pages.
 const MAX_CACHE_BYTES: usize = 384 << 20;
+/// Bytes of samples that the images remembered may keep between them all.
+const MAX_IMAGE_BYTES: usize = 384 << 20;
+/// Bytes of large blocks that drawing a page may add to those alive when it began before what can
+/// be made again is let go; with twice as many the page is left as it is. What is remembered from
+/// page to page is forgotten when a page begins with half as many added since nothing was.
+pub(crate) const ROOM: usize = 2 << 30;
+/// What every thread there is to paint with asks of that room, which is no less than [`ROOM`] nor
+/// more than twice as much: each keeps at hand what it is working on, the rows of an image or a
+/// piece of the content, and where they are many a page that is nothing out of the way needs more.
+const ROOM_EACH: usize = 128 << 20;
+/// How many bytes an operator and what it is given may take before the clock is looked at once
+/// more after it: what is given to one can go on for hundreds of megabytes.
+const FAR: usize = 1 << 20;
 
 // ---------------------------------------------------------------- resources
 
@@ -172,7 +181,9 @@ pub struct Cache {
     forms: HashMap<ObjRef, Arc<Form>>,
     textures: HashMap<(usize, u32, u32, [u32; 3]), Arc<Tex>>,
     fonts: HashMap<ObjRef, Arc<Font>>,
-    images: HashMap<ObjRef, Option<Arc<h1_image::Image>>>,
+    /// The images drawn, each with the bytes of samples it was last seen to keep, and the sum.
+    images: HashMap<ObjRef, (Option<Arc<h1_image::Image>>, usize)>,
+    image_bytes: usize,
     /// Isolated groups seen so far, by form, texture width and height.
     form_tex: HashMap<(usize, u32, u32), Vec<FormTex>>,
     /// Tells one drawing of a page from the next.
@@ -182,12 +193,48 @@ pub struct Cache {
     book: field::Book,
     bytes: usize,
     next_key: usize,
+    /// The bytes of large blocks that were alive when nothing was remembered here.
+    floor: Option<usize>,
+    /// The room of a page, where it is not [`ROOM`].
+    pub(crate) room: Option<usize>,
 }
 
 impl Cache {
     fn fresh_key(&mut self) -> usize {
         self.next_key += 1;
         self.next_key
+    }
+
+    /// The image of a stream, if it was drawn before and is remembered.
+    pub(crate) fn image(&self, id: &ObjRef) -> Option<Option<Arc<h1_image::Image>>> {
+        self.images.get(id).map(|(i, _)| i.clone())
+    }
+
+    /// Remembers the image of a stream, no more than `most` of them.
+    pub(crate) fn keep_image(&mut self, id: ObjRef, image: Option<Arc<h1_image::Image>>, most: usize) {
+        if self.images.len() >= most {
+            self.forget_images();
+        }
+        self.images.insert(id, (image, 0));
+    }
+
+    /// Counts the samples that an image remembered keeps now that it was drawn. An image keeps
+    /// its samples for as long as it is remembered, and a file may have thousands of large ones:
+    /// when they keep more than [`MAX_IMAGE_BYTES`] between them all, all are forgotten, and the
+    /// samples go when what was painted with them is on the page.
+    pub(crate) fn weigh_image(&mut self, id: &ObjRef, kept: usize) {
+        if let Some((_, counted)) = self.images.get_mut(id) {
+            self.image_bytes = self.image_bytes.saturating_sub(*counted) + kept;
+            *counted = kept;
+        }
+        if self.image_bytes > MAX_IMAGE_BYTES {
+            self.forget_images();
+        }
+    }
+
+    fn forget_images(&mut self) {
+        self.images.clear();
+        self.image_bytes = 0;
     }
 
     fn trim(&mut self) {
@@ -197,6 +244,40 @@ impl Cache {
             self.form_tex.clear();
             self.bytes = 0;
         }
+    }
+
+    fn room(&self) -> usize {
+        self.room.unwrap_or_else(|| h1_core::sys::pool().threads().saturating_mul(ROOM_EACH).clamp(ROOM, 2 * ROOM))
+    }
+
+    /// Forgets everything that can be made again.
+    fn forget(&mut self) {
+        self.forms.clear();
+        self.textures.clear();
+        self.form_tex.clear();
+        self.bytes = 0;
+        self.fonts.clear();
+        self.forget_images();
+    }
+
+    /// Called when a page begins: the bytes of large blocks alive then, which what the page takes
+    /// is measured from. Fonts and the like are remembered from page to page without being
+    /// weighed, and a file may have any number of them, of any size: when that much has been added
+    /// since nothing was remembered, all is forgotten.
+    pub(crate) fn air(&mut self) -> usize {
+        let live = h1_core::sys::large();
+        let floor = *self.floor.get_or_insert(live);
+        if live > floor.saturating_add(self.room() / 2) {
+            self.forget();
+            // What is left belongs to others.
+            let left = h1_core::sys::large();
+            self.floor = Some(left);
+            return left;
+        }
+        if live < floor {
+            self.floor = Some(live);
+        }
+        live
     }
 }
 
@@ -427,6 +508,10 @@ pub struct Interp<'a> {
     /// Pixels of the page's target per pixel of the device (above 1 when drawn finer to be reduced).
     dev: f64,
     deadline: Option<Instant>,
+    /// Bytes of large blocks alive past which room is made (see `crowded`), and those past which
+    /// the page is left as it is.
+    pub(crate) roomy: usize,
+    pub(crate) most: usize,
     /// Set when the time budget ran out; everything unwinds quietly.
     pub stopped: bool,
     /// Set (with `stopped`) when content run out of order turned out to need what came before it
@@ -448,11 +533,18 @@ pub struct Interp<'a> {
     pub(crate) unit: bool,
     /// What the dashes of the page have taken so far, whoever drew them (see [`Interp::dash_finest`]).
     pub(crate) dashes: Arc<AtomicU64>,
+    /// What was painted out of order and waits for its turn to go on the tape of the page (see
+    /// [`Interp::weigh`]); how many bytes of it are from here, and which of the clips and buffers
+    /// that several may keep are kept here.
+    pub(crate) waiting: Arc<exec::Waiting>,
+    pub(crate) weighed: usize,
+    pub(crate) kept: Vec<usize>,
 }
 
-/// How many rows of pixels the dashes of a page may cross between them all, for every pixel it has,
-/// and all be drawn dash by dash. A page is not the time its dashes take: beyond this, the finest of
-/// them are drawn as the tone they average to, which is what a dash too small for a pixel comes to.
+/// How many rows of pixels the dashes of a page that come closer than a pixel apart may cross
+/// between them all, for every pixel it has, and all be drawn dash by dash. A page is not the time
+/// its dashes take: beyond this, the finest of them are drawn as the tone they average to, which is
+/// what a dash too small for a pixel comes to.
 const DASH_ROWS: f64 = 8.0;
 /// How many more of those rows make the finest dashes that are drawn twice as coarse.
 const DASH_ROWS_TWICE: f64 = 1.0;
@@ -497,6 +589,8 @@ impl<'a> Interp<'a> {
         let gray = Arc::new(ColorSpace::Gray);
         let clip = Clip::rect(canvas.rect());
         let gs = GState::new(ctm, clip, &gray);
+        let live = h1_core::sys::large();
+        let room = cache.room();
         Interp {
             doc,
             cache,
@@ -535,6 +629,8 @@ impl<'a> Interp<'a> {
             os: 1.0,
             dev: 1.0,
             deadline,
+            roomy: live.saturating_add(room),
+            most: live.saturating_add(room.saturating_mul(2)),
             stopped: false,
             lost: false,
             sink: None,
@@ -544,6 +640,9 @@ impl<'a> Interp<'a> {
             beside: false,
             unit: false,
             dashes: Arc::default(),
+            waiting: Arc::default(),
+            weighed: 0,
+            kept: Vec::new(),
         }
     }
 
@@ -555,6 +654,43 @@ impl<'a> Interp<'a> {
     fn lose(&mut self) {
         self.lost = true;
         self.stopped = true;
+    }
+
+    /// Measures what the page takes from `live`, the bytes of large blocks alive when it began.
+    pub(crate) fn set_room(&mut self, live: usize) {
+        let room = self.cache.room();
+        self.roomy = live.saturating_add(room);
+        self.most = live.saturating_add(room.saturating_mul(2));
+    }
+
+    /// Makes room when the page has taken more memory than a page needs. A file can ask for any
+    /// amount of it in ways that nothing else here counts: fonts, forms and tables without number,
+    /// each a little different from the last and each remembered. What can be made again is let
+    /// go and what is recorded is painted, so that only what is in use stays; a page that goes on
+    /// growing after that is left as it is, like one that ran out of time.
+    #[cold]
+    pub(crate) fn crowded(&mut self, live: usize) {
+        if self.unit || self.fleeted {
+            // What is painted ahead of its turn waits whole: in order nothing does.
+            self.lose();
+            return;
+        }
+        if live > self.most {
+            self.stopped = true;
+            return;
+        }
+        self.res_cache.clear();
+        self.cache.forget();
+        self.doc.forget_object_streams();
+        self.masks.clear();
+        self.shades = Recent::default();
+        if let Some(t) = self.t.canvas.tape() {
+            t.press();
+        }
+        // What is still alive is in use: asked again when it has grown by half as much.
+        let room = self.cache.room();
+        let left = h1_core::sys::large();
+        self.roomy = left.saturating_add(room / 2).max(self.most.saturating_sub(room));
     }
 
     pub fn into_canvas(self) -> Canvas {
@@ -586,9 +722,12 @@ impl<'a> Interp<'a> {
     /// through `m` within `lim` is drawn with one by one (see [`StrokeStyle::finest`]). The dashes
     /// of a page are counted by the rows of pixels they cross, which is what they take to draw:
     /// while they are few for the pixels it has, every one is drawn. Past that, each stroke is
-    /// coarser than the one before by as much as they have gone past it, so that no page takes
-    /// more than a little longer for its dashes however many it asks for, and it always looks the
-    /// same. A stroke that is not drawn dash by dash counts for nothing.
+    /// coarser than the one before by as much as they have gone past it. Only dashes that come
+    /// closer than a pixel apart are counted at all: those are what take more rows than the stroke
+    /// has pixels, and their tone is what a pixel shows of them. Dashes that come a pixel apart or
+    /// more are each seen and are always drawn one by one. So no page takes much longer for its
+    /// dashes than for painting what they cover, however many it asks for, and it always looks
+    /// the same. A stroke that is not drawn dash by dash counts for nothing.
     pub(crate) fn dash_finest(&mut self, path: &Path, m: &Matrix, lim: IRect) -> f64 {
         if self.t.gs.line.dash.is_empty() {
             return FINEST_DASHES;
@@ -598,6 +737,12 @@ impl<'a> Interp<'a> {
         let rows = dash_rows(path, &line, m, lim) / px;
         let period = line.dash_period() * m.mean_scale();
         if !(rows > 0.0) {
+            return FINEST_DASHES;
+        }
+        if line.dash_pitch() * m.min_scale() >= px {
+            if let Some(t) = self.t.canvas.tape() {
+                t.toil((rows * DASH_WORK) as u64);
+            }
             return FINEST_DASHES;
         }
         let r = self.t.canvas.rect();
@@ -641,7 +786,12 @@ impl<'a> Interp<'a> {
         let raw = self.doc.key_dict(&res, cat.key()).and_then(|d| d.get(name.as_bytes()).cloned());
         let r = match raw {
             None => Res::Missing,
-            Some(o) => self.load(cat, &o, &res),
+            Some(o) => {
+                let r = self.load(cat, &o, &res);
+                // Loading may take long and much room: a file can name a new one each time.
+                self.clock();
+                r
+            }
         };
         if self.res_cache.len() >= MAX_RES_CACHE {
             self.res_cache.clear();
@@ -808,20 +958,19 @@ impl<'a> Interp<'a> {
         }
         let mut lx = ContentLexer::new(data);
         let mut st: Vec<Object> = Vec::with_capacity(16);
+        let mut at = 0;
         while let Some(op) = lx.next_op(&mut st) {
             self.ops += 1;
-            if self.ops & 0x3ff == 0 {
-                if let Some(d) = self.deadline {
-                    if Instant::now() >= d {
-                        self.stopped = true;
-                    }
-                }
+            // Every so many operators, and after one whose operands went on for very long.
+            if self.ops & 0x3ff == 0 || lx.pos - at > FAR {
+                self.clock();
             }
             if self.stopped {
                 break;
             }
             self.op(op, &st, &mut lx);
             st.clear();
+            at = lx.pos;
         }
     }
 
@@ -1154,7 +1303,17 @@ impl<'a> Interp<'a> {
         if r.is_empty() { IRect::EMPTY } else { r }
     }
 
+    /// Paints the path, clips with it, or both. Its shape may take longer alone than there is for
+    /// the page: what makes it stops short when the time is out, and the page stops there.
     fn paint_path(&mut self, fill: Option<FillRule>, stroke: bool, close: bool) {
+        let within = h1_core::sys::limit(self.deadline);
+        self.paint_whole_path(fill, stroke, close);
+        if within.passed() {
+            self.stopped = true;
+        }
+    }
+
+    fn paint_whole_path(&mut self, fill: Option<FillRule>, stroke: bool, close: bool) {
         if close {
             self.t.path.close();
         }
@@ -1282,9 +1441,15 @@ impl<'a> Interp<'a> {
         self.t.path.misses(m, &lim.to_rect(), reach)
     }
 
-    /// Lays the stroke of the path as a speck if it is one line, no more than a dot.
+    /// Lays the stroke of the path as a speck if it is one line, no more than a dot, or a point
+    /// that is closed.
     fn path_dot(&mut self) -> bool {
-        self.t.path.verbs == [Verb::Move, Verb::Line] && self.stroke_dot(self.t.path.pts[0], self.t.path.pts[1])
+        let p = &self.t.path;
+        match p.verbs[..] {
+            [Verb::Move, Verb::Line] => self.stroke_dot(p.pts[0], p.pts[1]),
+            [Verb::Move, Verb::Close] => self.stroke_dot(p.pts[0], p.pts[0]),
+            _ => false,
+        }
     }
 
     /// The pixels within `lim` that filling and stroking `path` can touch.
@@ -1379,6 +1544,21 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// Whether what is filled with the fill colour of the state can be left for the canvas to work
+    /// out: it records, and the colour is a plain one, which needs not know where the shape is.
+    pub(crate) fn leaves_for_later(&self) -> bool {
+        self.t.canvas.taping() && self.t.gs.fill.pattern.is_none()
+    }
+
+    /// Paints with the fill colour of the state letters whose shape is still to be worked out. Only
+    /// while [`Interp::leaves_for_later`].
+    pub(crate) fn paint_later(&mut self, later: h1_core::later::Later) {
+        let (rgb, alpha) = (self.t.gs.fill.rgb, self.t.gs.fill_alpha);
+        let mask = self.current_mask();
+        let p = Paint { src: Source::Solid(rgb), alpha, blend: self.t.gs.blend, smask: mask.as_ref() };
+        self.t.canvas.fill_later(later, &self.t.gs.clip, &p);
+    }
+
     /// Paints a mask with the fill or stroke colour of the state.
     pub fn paint(&mut self, cov: Mask, stroke: bool, scale: f32) {
         if cov.is_empty() {
@@ -1400,16 +1580,6 @@ impl<'a> Interp<'a> {
                 let region = cov.bounds().intersect(&self.reach());
                 if region.is_empty() {
                     return;
-                }
-                let mut cov = cov;
-                if let Pattern::Tiling(t) = &*pat
-                    && alpha == 1.0
-                    && blend == Blend::Normal
-                {
-                    match self.paint_cell(t, cov, region) {
-                        Some(c) => cov = c,
-                        None => return,
-                    }
                 }
                 if let Some(sh) = self.pattern_shader(&pat, rgb, region) {
                     let p = Paint { src: Source::Shader(&sh), alpha, blend, smask: mask.as_ref() };
@@ -1610,7 +1780,6 @@ impl<'a> Interp<'a> {
     }
 
     fn render_mask(&mut self, ms: &MaskState) -> Option<Arc<SoftMask>> {
-        let _p = h1_core::prof!("mask.render");
         let spec = &ms.spec;
         let lum = |c: [f32; 3]| 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2];
         let transfer = |v: f32| -> f32 {
@@ -1632,6 +1801,17 @@ impl<'a> Interp<'a> {
         if rect.is_empty() {
             return Some(Arc::new(SoftMask { rect: IRect::EMPTY, data: Vec::new(), outside }));
         }
+        let mut canvas = Canvas::transparent(rect);
+        if spec.luminosity {
+            let b = spec.backdrop;
+            for p in canvas.layers[0].px.chunks_exact_mut(4) {
+                p.copy_from_slice(&[b[0], b[1], b[2], 1.0]);
+            }
+        }
+        let gs = GState::new(ms.ctm, Clip::rect(rect), &self.gray);
+        let form = spec.form.clone();
+        let canvas = self.aside(canvas, gs, false, |me| me.do_form(&form, true));
+        let px = &canvas.layers[0].px;
         // The transfer function is sampled once.
         let table: Option<Vec<f32>> = spec.transfer.as_ref().map(|_| (0..=255).map(|i| transfer(i as f32 / 255.0)).collect());
         let apply = |v: f32| -> f32 {
@@ -1644,42 +1824,10 @@ impl<'a> Interp<'a> {
                 }
             }
         };
-        let luminosity = spec.luminosity;
-        let value = |p: &[f32; 4]| apply((if luminosity { lum([p[0], p[1], p[2]]) } else { p[3] }).clamp(0.0, 1.0));
-        let ground = if luminosity { [spec.backdrop[0], spec.backdrop[1], spec.backdrop[2], 1.0] } else { [0.0; 4] };
-        let form = spec.form.clone();
-        // One thing painted in a group of its own, over what is there: the group is of no use.
-        let alone = self.lone(&form).is_some();
-        // And if it is large it is painted as the page is, by every core. From its own corner: whole
-        // pixels away, everything falls on them as it did.
-        let taped = alone && !h1_core::sys::shared_out() && rect.width() as i64 * rect.height() as i64 >= MASK_TAPED;
-        let (canvas, clip, ctm) = if taped {
-            let (w, h) = (rect.width(), rect.height());
-            (Canvas::recording(w, h), IRect::new(0, 0, w, h), ms.ctm.then(&Matrix::translate(-rect.x0 as f64, -rect.y0 as f64)))
+        let data: Vec<f32> = if spec.luminosity {
+            px.chunks_exact(4).map(|p| apply(lum([p[0], p[1], p[2]]).clamp(0.0, 1.0))).collect()
         } else {
-            let mut canvas = Canvas::transparent(rect);
-            if luminosity {
-                canvas.layers[0].px.as_chunks_mut::<4>().0.fill(ground);
-            }
-            (canvas, rect, ms.ctm)
-        };
-        let gs = GState::new(ctm, Clip::rect(clip), &self.gray);
-        let canvas = self.aside(canvas, gs, false, |me| {
-            if !alone {
-                return me.do_form(&form, true);
-            }
-            me.t.gs.ctm = form.matrix.then(&me.t.gs.ctm);
-            if me.t.gs.ctm.is_finite() {
-                me.clip_user_rect(&form.bbox);
-                if !me.reach().is_empty() {
-                    me.run_form(&form);
-                }
-            }
-        });
-        let data: Vec<f32> = if taped {
-            canvas.into_plane(ground, value)?
-        } else {
-            canvas.layers[0].px.as_chunks::<4>().0.iter().map(value).collect()
+            px.chunks_exact(4).map(|p| apply(p[3].clamp(0.0, 1.0))).collect()
         };
         Some(Arc::new(SoftMask { rect, data, outside }))
     }
@@ -1694,7 +1842,6 @@ impl<'a> Interp<'a> {
     }
 
     fn tiling_shader(&mut self, t: &Tiling, rgb: [f32; 3], region: IRect) -> Option<Arc<dyn Shader>> {
-        let _p = h1_core::prof!("tiling");
         let form = &t.form;
         if self.depth >= MAX_DEPTH || self.active.contains(&form.key) || (form.content.is_empty() && form.heavy.is_none()) {
             return None;
@@ -1795,15 +1942,13 @@ impl<'a> Interp<'a> {
     /// Draws the visible tiles straight into a layer over `region`.
     #[allow(clippy::too_many_arguments)]
     fn tiles_direct(&mut self, form: &Arc<Form>, pm: &Matrix, xs: f64, ys: f64, tiles: (i64, i64, i64, i64), color: Option<[f32; 3]>, region: IRect) -> Option<Arc<dyn Shader>> {
-        if color.is_none()
-            && let Some(cells) = self.image_cells(form, pm, [xs, ys], tiles, region)
-        {
-            return Some(cells);
-        }
         let (i0, i1, j0, j1) = tiles;
         let w = region.width() as usize;
         let h = region.height() as usize;
-        let mut acc = vec![0.0f32; w * h * 4];
+        // The cells, for as long as each is of paint that can wait (see [`Tiles`]), and the pixels
+        // of them all from the first that is not.
+        let mut cells = Some(Vec::new());
+        let mut acc: Vec<f32> = Vec::new();
         let bbox = form.bbox;
         // Tiles that do not overlap add up; overlapping ones cover each other.
         let additive = bbox.width() <= xs * (1.0 + 1e-9) && bbox.height() <= ys * (1.0 + 1e-9);
@@ -1819,7 +1964,8 @@ impl<'a> Interp<'a> {
                 }
                 let gs = GState::new(m, Clip::rect(tb), &self.gray);
                 let form2 = form.clone();
-                let canvas = self.aside(Canvas::transparent(tb), gs, color.is_some(), |me| {
+                let on = if cells.is_some() { Canvas::listing(tb) } else { Canvas::transparent(tb) };
+                let mut canvas = self.aside(on, gs, color.is_some(), |me| {
                     let mut gs = GState::new(m, Clip::rect(tb), &me.gray);
                     if let Some(c) = color {
                         gs.fill.rgb = c;
@@ -1833,36 +1979,25 @@ impl<'a> Interp<'a> {
                 let p = [m.apply(bbox.x0, bbox.y0), m.apply(bbox.x1, bbox.y0), m.apply(bbox.x1, bbox.y1), m.apply(bbox.x0, bbox.y1)];
                 self.raster.polygon(&[[p[0].x, p[0].y], [p[1].x, p[1].y], [p[2].x, p[2].y], [p[3].x, p[3].y]]);
                 let cov = self.raster.finish(FillRule::NonZero);
-                let src = &canvas.layers[0];
-                cov.for_each(&mut |y, x0, x1, span| {
-                    let so = ((y - tb.y0) as usize * src.w + (x0 - tb.x0) as usize) * 4;
-                    let d0 = ((y - region.y0) as usize * w + (x0 - region.x0) as usize) * 4;
-                    for k in 0..(x1 - x0) as usize {
-                        let c = match span {
-                            Span::Solid => 1.0,
-                            Span::Aa(v) => v[k],
-                        };
-                        let s = &src.px[so + k * 4..so + k * 4 + 4];
-                        let d = &mut acc[d0 + k * 4..d0 + k * 4 + 4];
-                        // What stops at the edge of the cell has already left out the part of the
-                        // pixel beyond it; only what goes on past the edge is cut here. Taking the
-                        // product for both leaves a seam between cells that fill their boxes.
-                        let c = if c < 1.0 && s[3] > c { c / s[3] } else { 1.0 };
-                        if additive {
-                            for q in 0..4 {
-                                d[q] += s[q] * c;
-                            }
-                        } else {
-                            let keep = 1.0 - s[3] * c;
-                            for q in 0..4 {
-                                d[q] = d[q] * keep + s[q] * c;
-                            }
-                        }
+                if let Some(kept) = &mut cells {
+                    if let Some(fills) = canvas.take_listed() {
+                        kept.push(Cell { rect: tb, edge: cov, fills });
+                        continue;
                     }
-                });
+                    // This one was painted: so are those before it, now.
+                    acc = vec![0.0f32; w * h * 4];
+                    for c in cells.take().unwrap_or_default() {
+                        let made = Canvas::of_listed(c.rect, c.fills);
+                        lay_cell(&mut acc, region, &made.layers[0], &c.edge, additive);
+                    }
+                }
+                lay_cell(&mut acc, region, &canvas.layers[0], &cov, additive);
             }
         }
-        Some(Arc::new(LayerShader::from_premul(region, acc)))
+        match cells {
+            Some(cells) => Some(Arc::new(Tiles::new(region, additive, cells))),
+            None => Some(Arc::new(LayerShader::from_premul(region, acc))),
+        }
     }
 
 }
@@ -1886,5 +2021,42 @@ fn join_of(v: i64) -> Join {
         1 => Join::Round,
         2 => Join::Bevel,
         _ => Join::Miter,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Images are remembered until the samples they keep are more than [`MAX_IMAGE_BYTES`]
+    /// between them all: then all are forgotten, and the count begins again. An image that is
+    /// drawn again is counted once, with what it keeps now.
+    #[test]
+    fn images_are_forgotten_when_they_keep_too_much() {
+        let id = |num| ObjRef { num, generation: 0 };
+        let mut cache = Cache::default();
+        let each = MAX_IMAGE_BYTES / 4;
+        for n in 1..=4 {
+            cache.keep_image(id(n), None, 4096);
+            cache.weigh_image(&id(n), each);
+            // The same one again, keeping less and then as much as before.
+            cache.weigh_image(&id(n), each / 2);
+            cache.weigh_image(&id(n), each);
+        }
+        assert!((1..=4).all(|n| cache.image(&id(n)).is_some()));
+        assert_eq!(cache.image_bytes, MAX_IMAGE_BYTES);
+        // One byte more than they may keep.
+        cache.keep_image(id(5), None, 4096);
+        cache.weigh_image(&id(5), 1);
+        assert!((1..=5).all(|n| cache.image(&id(n)).is_none()));
+        assert_eq!(cache.image_bytes, 0);
+        // One that is not remembered counts for nothing.
+        cache.weigh_image(&id(6), MAX_IMAGE_BYTES);
+        assert_eq!(cache.image_bytes, 0);
+        // And no more of them than `most`, whatever they keep.
+        for n in 10..13 {
+            cache.keep_image(id(n), None, 2);
+        }
+        assert!(cache.image(&id(10)).is_none() && cache.image(&id(11)).is_none() && cache.image(&id(12)).is_some());
     }
 }

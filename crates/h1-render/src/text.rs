@@ -1,14 +1,14 @@
 //! Text: the text state, the showing operators and Type 3 glyphs.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use h1_core::geom::{IRect, Matrix};
-use h1_core::object::{Dict, Name, ObjRef, Object};
+use h1_core::later::Later;
+use h1_core::object::{Dict, Name, Object};
 use h1_core::path::Path;
 use h1_core::raster::FillRule;
 use h1_core::stroke::{dashes_many, stroke_into, stroke_parts};
-use h1_image::Layer;
-use h1_font::{Font, Glyph, NO_GLYPH};
+use h1_font::{Font, Glyph, NO_GLYPH, PIECE};
 
 use super::{Cat, Interp, Res, Together, args, lod, num};
 use crate::canvas::{Clip, Mask};
@@ -102,37 +102,25 @@ struct Show {
     reach: f64,
     /// Outlines to stroke, in user space.
     outline_path: Path,
-    /// Glyphs to fill, with the matrix that takes them to the device and the pixels they may touch.
-    letters: Vec<(Arc<Path>, Matrix, IRect)>,
+    /// There are glyphs to fill…
+    filling: bool,
+    /// … and these are their outlines.
+    later: Later,
 }
 
-/// Letters from which a piece of a line of text is long enough. A row of pixels across a few letters
-/// meets few outlines, and is painted from left to right in one go; across a whole line it meets
-/// hundreds, that start and end at as many heights, each of which has to be looked at apart.
-const PIECE: usize = 6;
-
-/// Where to cut a line of text in pieces that have no pixel in common, so that painting one after
-/// another is painting them together: the end of each piece.
-fn pieces(letters: &[(Arc<Path>, Matrix, IRect)]) -> Vec<usize> {
-    let mut ends = Vec::new();
-    // The pixels of the pieces already cut, and of the one that goes on.
-    let (mut done, mut now) = (IRect::EMPTY, IRect::EMPTY);
-    let mut from = 0;
-    for (i, (_, _, b)) in letters.iter().enumerate() {
-        if i - from >= PIECE && b.intersect(&now).is_empty() {
-            ends.push(i);
-            done = done.union(&now);
-            (now, from) = (IRect::EMPTY, i);
-        }
-        if !b.intersect(&done).is_empty() {
-            // The text comes back over itself.
-            return vec![letters.len()];
-        }
-        now = now.union(b);
+impl Show {
+    /// About how many bytes the shapes of the outlines that wait to be painted will be.
+    fn gathered(&self) -> usize {
+        self.later.bytes().saturating_add(self.outline_path.pts.len().saturating_mul(STROKED_POINT))
     }
-    ends.push(letters.len());
-    ends
 }
+
+/// About how many bytes the shapes of the outlines that a text operator gathers may be before it
+/// paints them: a string can hold more letters than there is memory for, and what it has gathered
+/// is then painted as it goes. A page full of letters that one operator shows is well under it.
+const MOST_GATHERED: usize = 64 << 20;
+/// About how many bytes of the shape of a stroke each point of its path makes.
+const STROKED_POINT: usize = 384;
 
 /// A piece of what a text operator shows: a string, or a shift of the text position in thousandths.
 pub(super) enum Bit<'a> {
@@ -151,90 +139,7 @@ pub(super) fn finite(v: f64) -> f64 {
     if v.is_finite() { v.clamp(-1e9, 1e9) } else { 0.0 }
 }
 
-/// Most fonts of one page read before it is run (see [`Interp::read_ahead`]).
-const MAX_AHEAD: usize = 64;
-/// Most pixels of images decoded with them.
-const MAX_AHEAD_PIXELS: u64 = 1 << 25;
-
-/// The names that `content` gives right before a `Tf` and its size, each once. It need not be exact: a name that is
-/// missed is looked up when its turn comes, and one too many is a font read for nothing.
-fn names_shown(content: &[u8]) -> Vec<Name> {
-    let space = |b: &u8| matches!(b, 0 | 9 | 10 | 12 | 13 | 32);
-    let mut names: Vec<Name> = Vec::new();
-    let mut at = 2;
-    while let Some(k) = content.get(at..).and_then(|rest| rest.windows(2).position(|w| w == b"Tf")) {
-        let op = at + k;
-        at = op + 2;
-        // Back over the size and the space on either side of it, to the name.
-        let before = &content[op.saturating_sub(192)..op];
-        let Some(end) = before.iter().rposition(|b| !space(b)) else { continue };
-        let Some(gap) = before[..=end].iter().rposition(space) else { continue };
-        let Some(end) = before[..gap].iter().rposition(|b| !space(b)) else { continue };
-        let Some(slash) = before[..=end].iter().rposition(|&b| b == b'/') else { continue };
-        let name = &before[slash + 1..=end];
-        // An escaped name can wait for the lexer.
-        if name.iter().any(|b| space(b) || *b == b'#') || names.iter().any(|n| n.as_bytes() == name) {
-            continue;
-        }
-        names.push(Name::new(name));
-        if names.len() == MAX_AHEAD {
-            break;
-        }
-    }
-    names
-}
-
 impl<'a> Interp<'a> {
-    /// Reads the fonts that `content` shows text with and decodes the images it draws, all at once, for
-    /// whoever asks for them later to find them ready. One after another, as the content asks for them,
-    /// they are most of the time that many pages take the first time.
-    pub(crate) fn read_ahead(&mut self, content: &[u8]) {
-        if self.sink.is_some() {
-            return;
-        }
-        let doc = self.doc;
-        let mut ids: Vec<ObjRef> = Vec::new();
-        if let Some(fonts) = self.res.as_ref().and_then(|r| doc.key_dict(r, Cat::Font.key())) {
-            for id in names_shown(content).iter().filter_map(|n| fonts.get(n.as_bytes())?.as_ref()) {
-                if !self.cache.fonts.contains_key(&id) && !ids.contains(&id) {
-                    ids.push(id);
-                }
-            }
-            if self.cache.fonts.len() + ids.len() > MAX_FONTS {
-                ids.clear();
-            }
-        }
-        let images = self.images_in(content);
-        let mut left = MAX_AHEAD_PIXELS;
-        let mut layers: Vec<(&Layer, u64)> = images.iter().flat_map(|i| i.eager(doc)).collect();
-        layers.retain(|l| {
-            let fits = l.1 <= left;
-            left -= if fits { l.1 } else { 0 };
-            fits
-        });
-        if ids.len() + layers.len() < 2 {
-            return;
-        }
-        // The largest first, for none of them to be left for the end.
-        layers.sort_by_key(|l| std::cmp::Reverse(l.1));
-        let _p = h1_core::prof!("read.ahead");
-        let read: Vec<OnceLock<Arc<Font>>> = ids.iter().map(|_| OnceLock::new()).collect();
-        let deadline = self.deadline;
-        h1_core::sys::pool().run(ids.len() + layers.len(), |i| match i.checked_sub(ids.len()) {
-            Some(i) => layers[i].0.ahead(doc, deadline),
-            None => {
-                if let Some(d) = doc.resolve(&Object::Ref(ids[i])).as_dict() {
-                    let _ = read[i].set(Arc::new(Font::load(doc, d)));
-                }
-            }
-        });
-        for (id, f) in ids.into_iter().zip(read) {
-            if let Some(f) = f.into_inner() {
-                self.cache.fonts.insert(id, f);
-            }
-        }
-    }
-
     /// The font behind a resource entry, shared between pages when it is an indirect object.
     pub(super) fn font(&mut self, raw: &Object) -> Option<Arc<Font>> {
         let id = raw.as_ref();
@@ -244,10 +149,7 @@ impl<'a> Interp<'a> {
             }
         }
         let o = self.doc.resolve(raw);
-        let f = {
-            let _p = h1_core::prof!("font.load");
-            Arc::new(Font::load(self.doc, o.as_dict()?))
-        };
+        let f = Arc::new(Font::load(self.doc, o.as_dict()?));
         if let Some(sink) = &mut self.sink {
             sink.learn(self.doc, o.as_dict()?, &f);
         }
@@ -401,6 +303,8 @@ impl<'a> Interp<'a> {
             self.t.gs.clip = Clip::rect(IRect::EMPTY);
             return;
         }
+        // The letters of a text object can be as many as a file cares to write.
+        let within = h1_core::sys::limit(self.deadline);
         if let Some(clip) = self.t.gs.clip.intersect_path(&path, &Matrix::IDENTITY, FillRule::NonZero, lim) {
             self.t.gs.clip = clip;
         } else {
@@ -408,6 +312,9 @@ impl<'a> Interp<'a> {
             path.fill_into(&Matrix::IDENTITY, &mut self.raster);
             let cov = self.raster.finish(FillRule::NonZero);
             self.t.gs.clip = self.t.gs.clip.intersect(cov);
+        }
+        if within.passed() {
+            self.stopped = true;
         }
     }
 
@@ -477,7 +384,7 @@ impl<'a> Interp<'a> {
         } else {
             0.0
         };
-        Some(Show { ts, font, vertical, type3, lim, limf: lim.to_rect(), visible, fill, stroke, clip, ctm, reach, outline_path: Path::new(), letters: Vec::new() })
+        Some(Show { ts, font, vertical, type3, lim, limf: lim.to_rect(), visible, fill, stroke, clip, ctm, reach, outline_path: Path::new(), filling: false, later: Later::new(lim, FillRule::NonZero) })
     }
 
     /// Text whose em is smaller than a pixel is laid as the ink of its glyphs: shows `bits` that
@@ -520,22 +427,37 @@ impl<'a> Interp<'a> {
                 }
             };
             if tiny.font.simple().is_some() {
-                for &b in s {
-                    let c = &tiny.codes[usize::from(b)];
-                    let c = if c.stamp == tiny.stamp { *c } else { self.learn_tiny(&mut tiny, b) };
-                    self.tiny_glyph(&c, &mut ink, x + along * ta, y + along * tb);
-                    along += c.advance;
+                for piece in s.chunks(PIECE) {
+                    for &b in piece {
+                        let c = &tiny.codes[usize::from(b)];
+                        let c = if c.stamp == tiny.stamp { *c } else { self.learn_tiny(&mut tiny, b) };
+                        self.tiny_glyph(&c, &mut ink, x + along * ta, y + along * tb);
+                        along += c.advance;
+                    }
+                    if piece.len() == PIECE && self.out_of_time() {
+                        break;
+                    }
                 }
             } else {
                 let mut glyphs = std::mem::take(&mut self.glyphs);
-                glyphs.clear();
-                tiny.font.decode(s, &mut glyphs);
-                for g in &glyphs {
-                    let c = self.tiny_code(&tiny, g);
-                    self.tiny_glyph(&c, &mut ink, x + along * ta, y + along * tb);
-                    along += c.advance;
+                let mut rest = s;
+                while !rest.is_empty() {
+                    glyphs.clear();
+                    let taken = tiny.font.decode_some(rest, PIECE, &mut glyphs);
+                    for g in &glyphs {
+                        let c = self.tiny_code(&tiny, g);
+                        self.tiny_glyph(&c, &mut ink, x + along * ta, y + along * tb);
+                        along += c.advance;
+                    }
+                    rest = &rest[taken.min(rest.len())..];
+                    if taken == 0 || !rest.is_empty() && self.out_of_time() {
+                        break;
+                    }
                 }
                 self.glyphs = glyphs;
+            }
+            if self.stopped {
+                break;
             }
         }
         self.lay_ink(&mut ink);
@@ -647,24 +569,27 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// Paints what a text operator gathered. Its shape may take longer alone than there is for the
+    /// page, like that of a path: what makes it stops short when the time is out, and the page
+    /// stops there.
     fn show_end(&mut self, cx: Show) {
+        let within = h1_core::sys::limit(self.deadline);
+        self.paint_shown(cx);
+        if within.passed() {
+            self.stopped = true;
+        }
+    }
+
+    fn paint_shown(&mut self, cx: Show) {
         let stroke = !cx.outline_path.is_empty();
         let mut fill = None;
-        if !cx.letters.is_empty() {
-            // Letters that are also stroked go with their stroke, and a pattern is made for all at once.
-            let whole = stroke || self.t.gs.fill.pattern.is_some();
-            let ends = if whole { vec![cx.letters.len()] } else { pieces(&cx.letters) };
-            let mut from = 0;
-            for end in ends {
-                if let Some(piece) = fill.take() {
-                    self.paint(piece, false, 1.0);
-                }
-                self.raster.begin(cx.lim);
-                for (outline, dev, _) in &cx.letters[from..end] {
-                    outline.fill_into(dev, &mut self.raster);
-                }
+        if cx.filling {
+            if !stroke && self.leaves_for_later() {
+                // Nothing else is painted with them: their shape can wait.
+                self.paint_later(cx.later);
+            } else {
+                cx.later.feed(&mut self.raster);
                 fill = Some(self.letters());
-                from = end;
             }
         }
         // Letters filled and stroked are one object too, like a path.
@@ -719,12 +644,35 @@ impl<'a> Interp<'a> {
             return self.record(cx, s);
         }
         let _p = h1_core::prof!("text.show");
+        let mut glyphs = std::mem::take(&mut self.glyphs);
+        let mut rest = s;
+        // A piece at a time: a string can be longer than there is memory for all its characters,
+        // or time to show them.
+        while !rest.is_empty() {
+            glyphs.clear();
+            let taken = cx.font.decode_some(rest, PIECE, &mut glyphs);
+            rest = &rest[taken.min(rest.len())..];
+            self.show_glyphs(cx, &glyphs);
+            if cx.gathered() >= MOST_GATHERED {
+                let Some(fresh) = self.show_begin() else { break };
+                self.show_end(std::mem::replace(cx, fresh));
+                // And painted now: more of the same is on its way.
+                if let Some(tape) = self.t.canvas.tape() {
+                    tape.press();
+                }
+            }
+            if taken == 0 || !rest.is_empty() && self.out_of_time() {
+                break;
+            }
+        }
+        self.glyphs = glyphs;
+    }
+
+    /// Shows characters of one string.
+    fn show_glyphs(&mut self, cx: &mut Show, glyphs: &[Glyph]) {
         let (fs, th) = (cx.ts.size, cx.ts.h_scale);
         let (vertical, visible, clip, fill, stroke) = (cx.vertical, cx.visible, cx.clip, cx.fill, cx.stroke);
-        let mut glyphs = std::mem::take(&mut self.glyphs);
-        glyphs.clear();
-        cx.font.decode(s, &mut glyphs);
-        for g in &glyphs {
+        for g in glyphs {
             if g.glyph != NO_GLYPH && (visible || clip) {
                 let (ox, oy) = if vertical { (-(g.v_origin[0] as f64) * fs * th, -(g.v_origin[1] as f64) * fs) } else { (0.0, 0.0) };
                 let local = Matrix::new(fs * th * g.x_scale as f64, 0.0, 0.0, fs, ox, oy + cx.ts.rise);
@@ -734,16 +682,17 @@ impl<'a> Interp<'a> {
                         let font = cx.font.clone();
                         self.type3_glyph(&font, g.glyph, &user);
                     }
-                } else if let Some(outline) = cx.font.outline(g.glyph) {
+                } else if let Some((outline, bounds)) = cx.font.outline_in(g.glyph) {
                     let dev = user.then(&cx.ctm);
                     if dev.is_finite() && !outline.is_empty() {
-                        let b = dev.transform_rect(&outline.bounds());
+                        let b = dev.transform_rect(&bounds);
                         if clip {
                             self.text.clip_used = true;
                         }
                         if b.intersects(&cx.limf) {
                             if fill {
-                                cx.letters.push((outline.clone(), dev, IRect::covering(&b)));
+                                cx.filling = true;
+                                cx.later.add(outline.clone(), dev, &b);
                             }
                             if clip {
                                 self.text.clip.append(&outline, &dev);
@@ -769,7 +718,12 @@ impl<'a> Interp<'a> {
                 tm.f = f;
             }
         }
-        self.glyphs = glyphs;
+    }
+
+    /// Whether the page stops here, asked between the pieces of a string that is very long.
+    fn out_of_time(&mut self) -> bool {
+        self.clock();
+        self.stopped
     }
 
     /// Runs the procedure of a Type 3 glyph; `user` takes the glyph's text-space unit square

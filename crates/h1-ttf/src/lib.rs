@@ -11,17 +11,17 @@
 //! emission (while retained in the point stream for composite anchor point matching).
 
 mod cmap;
+mod fit;
 mod glyf;
+mod hint;
 mod post;
-mod program;
 mod reader;
 
 use std::fmt;
-
-pub use program::Fitter;
+use std::sync::OnceLock;
 
 use cmap::CmapCache;
-use glyf::{Fit, LocaFormat};
+use glyf::LocaFormat;
 use post::PostIndex;
 use reader::{read_i16, read_tag, read_u16, read_u32};
 
@@ -97,6 +97,8 @@ pub struct Font<'a> {
     cmap_cache: CmapCache,
     post: Option<&'a [u8]>,
     post_index: PostIndex<'a>,
+    /// The font's programs, run the first time a glyph needs them. `None` inside if they cannot be run.
+    programs: OnceLock<Option<hint::Programs<'a>>>,
 }
 
 impl fmt::Debug for Font<'_> {
@@ -261,6 +263,7 @@ impl<'a> Font<'a> {
             cmap_cache,
             post,
             post_index: PostIndex::new(),
+            programs: OnceLock::new(),
         })
     }
 
@@ -324,33 +327,38 @@ impl<'a> Font<'a> {
     /// Returns `Ok(false)` for an empty or out-of-range glyph, `Ok(true)` when contours were
     /// emitted, or `Err(Error::NoGlyfTable)` when the font has no `glyf`/`loca` tables.
     pub fn outline(&self, glyph: u16, sink: &mut dyn OutlineSink) -> Result<bool, Error> {
-        self.outline_with(None, glyph, sink)
-    }
-
-    /// The outline of `glyph` with its strokes where its program puts them, if there is a [`Fitter`].
-    pub fn outline_with(&self, fitter: Option<&Fitter>, glyph: u16, sink: &mut dyn OutlineSink) -> Result<bool, Error> {
         let (Some(glyf), Some(loca)) = (self.glyf, self.loca) else {
             return Err(Error::NoGlyfTable);
         };
-        let metrics = |g| (self.advance_width(g), self.left_side_bearing(g));
-        let fit = fitter.map(|fitter| Fit { fitter, metrics: &metrics });
-        Ok(glyf::outline(glyf, loca, self.loca_format, self.num_glyphs, glyph, fit.as_ref(), sink))
+        let plain = glyf::collect(glyf, loca, self.loca_format, self.num_glyphs, glyph);
+        // A glyph made of others that says with a program how they go together is drawn the program's way
+        // when that is another glyph than the one its record lays.
+        let fitted = if plain.programmed { fit::fitted(self, glyf, loca, glyph, &plain) } else { None };
+        Ok(glyf::emit_outline(fitted.as_ref().unwrap_or(&plain), sink))
     }
 
-    /// Whether the font says it is of a family whose glyphs are loose strokes that only make letters
-    /// once their programs have run.
-    pub fn is_loose(&self) -> bool {
-        // The names are in one byte for each letter or in two, of which the first is zero.
-        self.table(b"name").is_some_and(|t| {
-            let t: Vec<u8> = t.iter().take(1 << 16).copied().filter(|b| *b != 0).collect();
-            is_loose_name(&t)
-        })
+    /// The font's programs, after the two that run before any glyph's.
+    fn programs(&self) -> Option<&hint::Programs<'a>> {
+        let run = || {
+            let table = |tag| self.table(tag).unwrap_or(&[]);
+            hint::Programs::new(table(b"fpgm"), table(b"prep"), table(b"cvt "), self.table(b"maxp")?, self.units_per_em)
+        };
+        self.programs.get_or_init(run).as_ref()
     }
 
-    /// Runs the font and preparation programs, for [`Font::outline_with`]. `None` if they fail.
-    pub fn fitter(&self) -> Option<Fitter> {
-        let t = |tag| self.table(tag).unwrap_or(&[]);
-        Fitter::new(t(b"fpgm"), t(b"prep"), t(b"cvt "), t(b"maxp"), self.units_per_em)
+    /// How far up a glyph's column starts and how far down it ends, for a glyph whose outline reaches up to
+    /// `top`: from the font's vertical metrics, or from how far its lines reach up and down.
+    fn up_and_down(&self, glyph: u16, top: i32) -> (i32, i32) {
+        let known = || {
+            let (vhea, vmtx) = (self.table(b"vhea")?, self.table(b"vmtx")?);
+            let long = usize::from(read_u16(vhea, 34)?).min(vmtx.len() / 4);
+            let g = usize::from(glyph);
+            let tall = read_u16(vmtx, g.min(long.checked_sub(1)?) * 4)?;
+            let bearing = if g < long { read_i16(vmtx, g * 4 + 2)? } else { read_i16(vmtx, long * 4 + (g - long) * 2)? };
+            let start = top + i32::from(bearing);
+            Some((start, start - i32::from(tall)))
+        };
+        known().unwrap_or((i32::from(self.ascender), i32::from(self.descender)))
     }
 
     /// Horizontal advance width from `hmtx`, applying the "last advance repeats" rule.
@@ -477,12 +485,6 @@ impl<'a> Font<'a> {
     pub fn descender(&self) -> i16 {
         self.descender
     }
-}
-
-/// Whether a name has in it that of a family of fonts made of loose strokes.
-pub fn is_loose_name(name: &[u8]) -> bool {
-    const FAMILIES: [&[u8]; 9] = [b"DFKai", b"DFGirl", b"DFGothic", b"DFGyoSho", b"DFHei", b"DFMing", b"DFSong", b"HuaTian", b"MingLi"];
-    FAMILIES.iter().any(|f| name.windows(f.len()).any(|w| w == *f))
 }
 
 fn resolve_face_offset(data: &[u8], index: u32) -> Result<usize, Error> {

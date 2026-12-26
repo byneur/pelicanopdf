@@ -1,6 +1,8 @@
 [package]
 name = "pelicanopdf"
 description = "PelicanoPDF: lector de PDF y adaptador de pdf-arena"
+authors = ["byneur", "felipe9962"]
+repository = "https://github.com/byneur/pelicanopdf"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
