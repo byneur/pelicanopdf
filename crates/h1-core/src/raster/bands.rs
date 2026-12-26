@@ -2216,6 +2216,11 @@ fn knots(cx: &Ctx, ws: &mut Scratch, a: usize, b: usize, from: usize, ya: f64, y
             continue;
         }
         if q > p + 1 && tangled(&ws.keys[p..q], &ws.xt, &ws.xb, eps) {
+            if !renorm && straight(cx, ws, a, b, p..q, ya, yb, wind) {
+                wind += down - up;
+                p = q;
+                continue;
+            }
             for (ta, tb) in [(ya, ym), (ym, yb)] {
                 let tm = 0.5 * (ta + tb);
                 let check = levels > 1 && tb - ta > 1e-6;
@@ -2249,6 +2254,89 @@ fn knots(cx: &Ctx, ws: &mut Scratch, a: usize, b: usize, from: usize, ya: f64, y
         }
         p = q;
     }
+}
+
+/// Cadenas de un lote que se resuelven por sus cruces exactos.
+const FEW: usize = 6;
+/// Trozos, como mucho, en que esos cruces parten la banda.
+const CUTS: usize = 12;
+
+/// Pinta un lote de pocas cadenas que cruzan la banda `ya..yb` de lado a lado en línea recta: entre un
+/// cruce y el siguiente su orden no cambia, así que el área es exacta. Si no son así, no hace nada y
+/// devuelve `false`. Las claves del lote son `ws.keys[lot]`.
+#[allow(clippy::too_many_arguments)]
+fn straight(cx: &Ctx, ws: &mut Scratch, a: usize, b: usize, lot: std::ops::Range<usize>, ya: f64, yb: f64, wind: i32) -> bool {
+    let n = lot.len();
+    if n > FEW {
+        return false;
+    }
+    let wf = cx.clip.width() as f64;
+    let Scratch { keys, part, verts, xt, xb, acc, touched, .. } = ws;
+    let strips = &part[a..b];
+    // De cada cadena, su x arriba, lo que avanza hasta abajo y su sentido.
+    let mut line = [(0.0f64, 0.0f64, 0i32); FEW];
+    for (l, &k) in line.iter_mut().zip(&keys[lot]) {
+        let i = (k as u32 >> 1) as usize;
+        let (s, t, u) = (&strips[i], xt[i], xb[i]);
+        let whole = s.top <= ya + 1e-9 && s.bot >= yb - 1e-9 && verts[s.v0 as usize + 1][1] >= yb - 1e-9;
+        // En los topes la x está recortada y ya no dice por dónde va la recta.
+        if !whole || t.min(u) <= -1.0 || t.max(u) >= wf + 1.0 {
+            return false;
+        }
+        *l = (t, u - t, 1 - 2 * (k & 1) as i32);
+    }
+    let line = &mut line[..n];
+    let mut cuts = [1.0f64; CUTS + 1];
+    let mut m = 0;
+    for i in 1..n {
+        for j in 0..i {
+            let (dt, turn) = (line[i].0 - line[j].0, line[j].1 - line[i].1);
+            // Se cruzan donde `dt = turn · t`.
+            if dt * (dt - turn) < 0.0 {
+                if m + 1 == CUTS {
+                    return false;
+                }
+                let (t, mut k) = (dt / turn, m);
+                while k > 0 && cuts[k - 1] > t {
+                    cuts[k] = cuts[k - 1];
+                    k -= 1;
+                }
+                cuts[k] = t;
+                m += 1;
+            }
+        }
+    }
+    cuts[m] = 1.0;
+    let mut t0 = 0.0;
+    for &t1 in &cuts[..=m] {
+        if t1 - t0 <= 1e-9 {
+            continue;
+        }
+        let tm = 0.5 * (t0 + t1);
+        for i in 1..n {
+            let l = line[i];
+            let x = l.0 + l.1 * tm;
+            let mut j = i;
+            while j > 0 && line[j - 1].0 + line[j - 1].1 * tm > x {
+                line[j] = line[j - 1];
+                j -= 1;
+            }
+            line[j] = l;
+        }
+        let d = (t1 - t0) * (yb - ya);
+        let mut w = wind;
+        for &(x, dx, turn) in line.iter() {
+            let (i0, i1) = (cx.inside(w), cx.inside(w + turn));
+            w += turn;
+            if i0 != i1
+                && let Some((from, to)) = acc_line(acc, wf, x + dx * t0, x + dx * t1, if i1 { d } else { -d })
+            {
+                mark(touched, from, to);
+            }
+        }
+        t0 = t1;
+    }
+    true
 }
 
 /// Sorts the keys of a few chains.

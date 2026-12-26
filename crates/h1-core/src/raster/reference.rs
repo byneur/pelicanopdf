@@ -1,5 +1,6 @@
 //! The rasteriser and the flattening as they were before they were made fast: one thread, no
-//! shortcuts. The tests hold the current ones against them.
+//! shortcuts. The tests hold the current ones against them. Where a few straight chains cross, both
+//! cut the band at the crossings, which `los_cruces_de_pocas_cadenas_son_exactos` holds against brute force.
 
 use super::FillRule;
 use crate::cov::Cov;
@@ -732,14 +733,61 @@ fn band(cx: &Ctx, ws: &mut Scratch, members: &[u32], ya: f64, yb: f64, levels: u
         let lot = &keys[p..q];
         if lot.len() > 1 && tangled(lot, &ends, eps) {
             let inner: Vec<u32> = lot.iter().map(|&k| k as u32).collect();
-            band(cx, ws, &inner, ya, ym, levels - 1, renorm, wind);
-            band(cx, ws, &inner, ym, yb, levels - 1, renorm, wind);
+            if renorm || !by_crossings(cx, ws, &inner, &ends, ya, yb, wind) {
+                band(cx, ws, &inner, ya, ym, levels - 1, renorm, wind);
+                band(cx, ws, &inner, ym, yb, levels - 1, renorm, wind);
+            }
             wind += inner.iter().map(|&ai| chains[ws.active[ai as usize].chain as usize].dir).sum::<i32>();
         } else {
             wind = paint(cx, ws, lot, ya, yb, renorm, wind);
         }
         p = q;
     }
+}
+
+/// A lot of at most six chains, all straight from the top of the band to its bottom and inside the clip:
+/// the band is cut at each height where two of them cross, eleven at most, and between two cuts they
+/// are simply in order. Paints nothing and returns `false` for any other lot.
+fn by_crossings(cx: &Ctx, ws: &mut Scratch, lot: &[u32], ends: &[[f64; 2]], ya: f64, yb: f64, wind: i32) -> bool {
+    let wf = cx.clip.width() as f64;
+    let chain = |ws: &Scratch, ai: u32| (ws.active[ai as usize].cur as usize, &cx.chains[ws.active[ai as usize].chain as usize]);
+    let straight = lot.iter().all(|&ai| {
+        let (cur, c) = chain(ws, ai);
+        let (top, bot) = (cx.pts[c.start as usize][1], cx.pts[c.end as usize][1]);
+        top <= ya + 1e-9 && bot >= yb - 1e-9 && cx.pts[cur + 1][1] >= yb - 1e-9 && ends[ai as usize].iter().all(|&x| x > -1.0 && x < wf + 1.0)
+    });
+    if lot.len() > 6 || !straight {
+        return false;
+    }
+    let at = |ai: u32, t: f64| ends[ai as usize][0] * (1.0 - t) + ends[ai as usize][1] * t;
+    let mut cuts = vec![0.0, 1.0];
+    for (i, &p) in lot.iter().enumerate() {
+        for &q in &lot[..i] {
+            let (above, below) = (at(p, 0.0) - at(q, 0.0), at(p, 1.0) - at(q, 1.0));
+            if above > 0.0 && below < 0.0 || above < 0.0 && below > 0.0 {
+                cuts.push(above.abs() / (above.abs() + below.abs()));
+            }
+        }
+    }
+    if cuts.len() > 13 {
+        return false;
+    }
+    cuts.sort_unstable_by(f64::total_cmp);
+    for c in cuts.windows(2) {
+        let mut order = lot.to_vec();
+        order.sort_by(|&p, &q| at(p, 0.5 * (c[0] + c[1])).total_cmp(&at(q, 0.5 * (c[0] + c[1]))));
+        let mut wind = wind;
+        for ai in order {
+            let next = wind + chain(ws, ai).1.dir;
+            let inside = |w: i32| if cx.even_odd { w & 1 != 0 } else { w != 0 };
+            let sign = inside(next) as i32 - inside(wind) as i32;
+            wind = next;
+            if sign != 0 {
+                acc_line(&mut ws.acc, &mut ws.touched, wf, at(ai, c[0]), at(ai, c[1]), (c[1] - c[0]) * (yb - ya) * sign as f64);
+            }
+        }
+    }
+    true
 }
 
 /// Adds what the chains of `keys`, which are in order from left to right, bound in the band

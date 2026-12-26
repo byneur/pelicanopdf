@@ -1299,3 +1299,38 @@ fn a_shape_out_of_time_is_left_bare() {
         assert!(pixels_of(&ws.out, clip, "after") == want);
     }
 }
+
+/// Donde pocas cadenas se cruzan dentro de una fila el área es la exacta: se mide contra un barrido por
+/// fuerza bruta, que no sabe nada de cruces. Partir la fila en mitades se iba hasta 0,037.
+#[test]
+fn los_cruces_de_pocas_cadenas_son_exactos() {
+    let clip = IRect { x0: 0, y0: 0, x1: 24, y1: 24 };
+    let mut rng = Rng(77);
+    let mut worst = 0.0f64;
+    for round in 0..120 {
+        // Triángulos grandes, unos sobre otros y en los dos sentidos: sus lados se cruzan lejos de las puntas.
+        let shapes: Contours = (0..1 + round % 3)
+            .map(|_| (0..3).map(|_| [rng.range(-6.0, 30.0), rng.range(-6.0, 30.0)]).collect())
+            .collect();
+        for even_odd in [false, true] {
+            let rule = if even_odd { FillRule::EvenOdd } else { FillRule::NonZero };
+            let mut r = Raster::new();
+            r.begin(clip);
+            shapes.iter().for_each(|p| r.polygon(p));
+            let got = pixels_of(&r.finish(rule), clip, "cruces");
+            let (want, _) = exact_union_reference(&shapes, clip, 512, even_odd);
+            for (i, (&g, w)) in got.iter().zip(&want).enumerate() {
+                // Con una punta en la fila hay un lado que se dobla dentro de ella: eso va por mitades.
+                let y = (i / 24) as f64;
+                if shapes.iter().flatten().any(|p| p[1] >= y && p[1] <= y + 1.0) {
+                    continue;
+                }
+                // Lo que Cov redondea a vacío o a lleno no es cosa del cruce.
+                if g != 0.0 && g != 1.0 {
+                    worst = worst.max((g as f64 - w).abs());
+                }
+            }
+        }
+    }
+    assert!(worst < 1e-3, "{worst}");
+}
