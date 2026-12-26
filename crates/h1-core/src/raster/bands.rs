@@ -135,7 +135,7 @@ pub(super) fn bands(cx: &Ctx, ws: &mut Scratch, y: f64) {
     } else {
         // How often a band whose chains cross may be halved.
         let levels = match ws.strips.len() {
-            0..=64 => 3,
+            0..=64 => 4,
             65..=4096 => 2,
             4097..=65536 => 1,
             _ => 0,
