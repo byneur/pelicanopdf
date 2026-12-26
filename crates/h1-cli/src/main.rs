@@ -232,7 +232,10 @@ fn run(args: Vec<OsString>) -> i32 {
 fn main() {
     h1_core::prof::start();
     let args: Vec<OsString> = std::env::args_os().collect();
-    let code = match std::thread::Builder::new().stack_size(STACK).spawn(move || run(args)) {
+    let code = match std::thread::Builder::new().stack_size(STACK).spawn(move || {
+        h1_core::sys::hurry();
+        run(args)
+    }) {
         Ok(h) => h.join().unwrap_or(1),
         Err(_) => 1,
     };

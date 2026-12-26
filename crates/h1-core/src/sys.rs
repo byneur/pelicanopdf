@@ -209,6 +209,8 @@ impl Drop for FileData {
 type JobFn = dyn Fn(usize) + Sync;
 
 struct Job {
+    /// Cuántos hilos más pueden sumarse (véase [`seats`]).
+    seats: usize,
     /// Lifetime-erased pointer to the caller's closure; valid while the job is installed.
     f: *const JobFn,
     next: Arc<AtomicUsize>,
@@ -239,6 +241,8 @@ pub struct Pool {
     shared: Arc<Shared>,
     workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
     threads: usize,
+    /// De esos hilos, los que caben en los núcleos rápidos.
+    fast: usize,
     /// Serialises top-level jobs.
     gate: Mutex<()>,
 }
@@ -300,7 +304,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Pool {
-    fn new(threads: usize) -> Pool {
+    fn new(threads: usize, fast: usize) -> Pool {
         let shared = Arc::new(Shared {
             state: Mutex::new(State { job: None, epoch: 0, active: 0, shutdown: false }),
             wake: Condvar::new(),
@@ -311,6 +315,7 @@ impl Pool {
             let sh = shared.clone();
             let h = std::thread::Builder::new().stack_size(8 << 20).spawn(move || {
                 IN_POOL.with(|c| c.set(true));
+                hurry();
                 let mut seen = 0u64;
                 loop {
                     let (f, next, total, panicked, by, let_go);
@@ -322,7 +327,8 @@ impl Pool {
                             }
                             if st.epoch != seen {
                                 seen = st.epoch;
-                                if let Some(j) = &st.job {
+                                if let Some(j) = st.job.as_mut().filter(|j| j.seats > 0) {
+                                    j.seats -= 1;
                                     f = j.f;
                                     next = j.next.clone();
                                     total = j.total;
@@ -371,7 +377,7 @@ impl Pool {
             }
         }
         let threads = workers.len() + 1;
-        Pool { shared, workers: Mutex::new(workers), threads, gate: Mutex::new(()) }
+        Pool { shared, workers: Mutex::new(workers), threads, fast: fast.clamp(1, threads), gate: Mutex::new(()) }
     }
 
     pub fn threads(&self) -> usize {
@@ -408,7 +414,7 @@ impl Pool {
             let fptr: *const JobFn =
                 unsafe { std::mem::transmute::<&(dyn Fn(usize) + Sync + '_), &'static JobFn>(fref) };
             let mut st = lock(&self.shared.state);
-            st.job = Some(Job { f: fptr, next: next.clone(), total, panicked: panicked.clone(), by: BY.with(|b| b.get()), let_go: let_go.clone() });
+            st.job = Some(Job { seats: seats(total, self.threads, self.fast) - 1, f: fptr, next: next.clone(), total, panicked: panicked.clone(), by: BY.with(|b| b.get()), let_go: let_go.clone() });
             st.epoch += 1;
             drop(st);
             self.shared.wake.notify_all();
@@ -471,6 +477,7 @@ pub fn set_threads(n: usize) {
 pub fn pool() -> &'static Pool {
     POOL.get_or_init(|| {
         let mut n = THREADS_OVERRIDE.load(Ordering::Relaxed);
+        let told = n != 0;
         #[cfg(feature = "prof")]
         if let Some(v) = std::env::var("H1_THREADS").ok().and_then(|v| v.parse().ok()) {
             n = v;
@@ -478,7 +485,8 @@ pub fn pool() -> &'static Pool {
         if n == 0 {
             n = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(1);
         }
-        Pool::new(n.clamp(1, 64))
+        let n = n.clamp(1, 64);
+        Pool::new(n, fast_cores().filter(|_| !told).unwrap_or(n))
     })
 }
 
@@ -498,14 +506,35 @@ pub fn shared_out() -> bool {
 /// than the others holds all of them back while they wait for it, which costs more than the core gives:
 /// where the system tells its fast cores from its slow ones, no more threads than fast cores.
 pub fn abreast() -> usize {
-    let n = pool().threads();
+    pool().fast
+}
+
+/// Partes por hilo a partir de las que un trabajo se reparte también entre los núcleos lentos.
+const MANY: usize = 16;
+
+/// Entre cuántos hilos se reparte un trabajo de `total` partes. Quien lo encarga espera a la última:
+/// si son pocas, un núcleo lento que coja una hace esperar a todos más de lo que ayuda.
+fn seats(total: usize, threads: usize, fast: usize) -> usize {
+    if total < MANY * threads { fast } else { threads }.max(1)
+}
+
+/// Pide al sistema para este hilo el trato de lo que alguien espera delante de la pantalla.
+pub fn hurry() {
     #[cfg(target_os = "macos")]
-    if THREADS_OVERRIDE.load(Ordering::Relaxed) == 0
-        && let Some(fast) = fast_cores()
     {
-        return n.min(fast);
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
+        }
+        /// `QOS_CLASS_USER_INTERACTIVE`.
+        const INTERACTIVE: u32 = 0x21;
+        // SAFETY: solo cambia la prioridad de este hilo; si no puede, lo dice y todo sigue igual.
+        unsafe { pthread_set_qos_class_self_np(INTERACTIVE, 0) };
     }
-    n
+}
+
+#[cfg(not(target_os = "macos"))]
+fn fast_cores() -> Option<usize> {
+    None
 }
 
 /// The cores of the fastest kind, on a machine that has more than one kind and says so.
@@ -561,9 +590,27 @@ mod tests {
         assert!(after >= before && after > 48 << 20, "{before} then {after}");
     }
 
+    /// Con menos sitios que hilos todo se hace igual, y nunca trabajan más de los que caben.
+    #[test]
+    fn los_trabajos_cortos_no_usan_los_nucleos_lentos() {
+        assert_eq!((seats(3, 10, 8), seats(159, 10, 8), seats(160, 10, 8), seats(1, 1, 1)), (8, 8, 10, 1));
+        let p = Pool::new(6, 2);
+        for total in [2, 5, 40, 95, 96, 500] {
+            let (now, most, sum) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+            p.run(total, |i| {
+                most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                sum.fetch_add(i + 1, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_micros(200));
+                now.fetch_sub(1, Ordering::SeqCst);
+            });
+            assert_eq!(sum.load(Ordering::SeqCst), total * (total + 1) / 2);
+            assert!(most.load(Ordering::SeqCst) <= if total < 96 { 2 } else { 6 }, "{total}");
+        }
+    }
+
     #[test]
     fn pool_runs_everything_once() {
-        let p = Pool::new(4);
+        let p = Pool::new(4, 4);
         for round in 0..50 {
             let n = 1 + round * 37;
             let hits: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
@@ -590,7 +637,7 @@ mod tests {
 
     #[test]
     fn work_gives_up_when_its_time_is_out_and_only_then() {
-        let p = Pool::new(4);
+        let p = Pool::new(4, 4);
         let long = std::time::Duration::from_secs(3600);
         let asked = |n: usize| {
             let yes = AtomicUsize::new(0);
@@ -646,7 +693,7 @@ mod tests {
 
     #[test]
     fn pool_propagates_panics() {
-        let p = Pool::new(3);
+        let p = Pool::new(3, 3);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             p.run(100, |i| {
                 if i == 57 {

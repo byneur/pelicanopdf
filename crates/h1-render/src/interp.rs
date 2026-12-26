@@ -1837,9 +1837,9 @@ impl<'a> Interp<'a> {
         let form = spec.form.clone();
         // One thing painted in a group of its own, over what is there: the group is of no use.
         let alone = self.lone(&form).is_some();
-        // And if it is large it is painted as the page is, by every core. From its own corner: whole
+        // If it is large it is painted as the page is, by every core. From its own corner: whole
         // pixels away, everything falls on them as it did.
-        let taped = alone && !h1_core::sys::shared_out() && rect.width() as i64 * rect.height() as i64 >= MASK_TAPED;
+        let taped = !h1_core::sys::shared_out() && rect.width() as i64 * rect.height() as i64 >= MASK_TAPED;
         let (canvas, clip, ctm) = if taped {
             let (w, h) = (rect.width(), rect.height());
             (Canvas::recording(w, h), IRect::new(0, 0, w, h), ms.ctm.then(&Matrix::translate(-rect.x0 as f64, -rect.y0 as f64)))

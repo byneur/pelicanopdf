@@ -210,9 +210,11 @@ impl<'a> Interp<'a> {
         let _p = h1_core::prof!("read.ahead");
         let read: Vec<OnceLock<Arc<Font>>> = ids.iter().map(|_| OnceLock::new()).collect();
         let deadline = self.deadline;
-        h1_core::sys::pool().run(ids.len() + layers.len(), |i| match i.checked_sub(ids.len()) {
-            Some(i) => layers[i].0.ahead(doc, deadline),
-            None => {
+        // Las imágenes por delante: la mayor tarda más que todas las letras juntas, y la coge antes
+        // quien ya está despierto.
+        h1_core::sys::pool().run(ids.len() + layers.len(), |i| match i.checked_sub(layers.len()) {
+            None => layers[i].0.ahead(doc, deadline),
+            Some(i) => {
                 if let Some(d) = doc.resolve(&Object::Ref(ids[i])).as_dict() {
                     let _ = read[i].set(Arc::new(Font::load(doc, d)));
                 }
