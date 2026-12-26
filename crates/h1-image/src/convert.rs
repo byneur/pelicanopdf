@@ -2,7 +2,7 @@
 //! RGB itself in 16 bits when the way there is not linear, or 16-bit premultiplied RGBA.
 
 use crate::reduce::Row;
-use h1_color::{ColorSpace, MAX_ARITY};
+use h1_color::{Bytes, ColorSpace, MAX_ARITY};
 use std::sync::Arc;
 
 /// How the samples are packed.
@@ -32,6 +32,8 @@ enum Kind {
     Linear(Linear),
     /// One component of up to 8 bits.
     Table(Vec<[u16; 3]>),
+    /// Componentes de 8 bits de un espacio con atajo.
+    Bytes(Bytes),
     /// Anything else, through the colour space.
     General { cs: Arc<ColorSpace>, lo: Vec<f32>, step: Vec<f32> },
 }
@@ -101,11 +103,14 @@ impl Converter {
                 let (a, b) = range(0);
                 Kind::Table((0..1u32 << bpc).map(|v| rgb16(cs.to_rgb(&[a + v as f32 * (b - a) / max]))).collect())
             }
-            _ => Kind::General {
-                cs: cs.clone(),
-                lo: (0..nc).map(|i| range(i).0).collect(),
-                step: (0..nc).map(|i| (range(i).1 - range(i).0) / max).collect(),
-            },
+            _ => {
+                let lo: Vec<f32> = (0..nc).map(|i| range(i).0).collect();
+                let step: Vec<f32> = (0..nc).map(|i| (range(i).1 - range(i).0) / max).collect();
+                match Bytes::new(cs, &lo, &step).filter(|_| bpc == 8) {
+                    Some(b) => Kind::Bytes(b),
+                    None => Kind::General { cs: cs.clone(), lo, step },
+                }
+            }
         };
         Converter { packing, kind, key }
     }
@@ -158,6 +163,11 @@ impl Converter {
                     unpack8(raw, bpc, xa, xb, &mut s.b8);
                     s.b16.extend(s.b8.iter().flat_map(|&v| t[v as usize]));
                 }
+                Row::U16(&s.b16)
+            }
+            Kind::Bytes(b) => {
+                s.b16.clear();
+                b.row(&raw[xa * nc..xb * nc], &mut s.b16, rgb16);
                 Row::U16(&s.b16)
             }
             Kind::General { cs, lo, step } => {

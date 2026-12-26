@@ -153,21 +153,29 @@ fn cmyk_node_made(n: &[AtomicU32; 4], i: usize) -> [f32; 3] {
 /// needed, onto a 17⁴ sRGB lattice and interpolated by 4D Kuhn simplex (pentatope) lookup.
 #[inline]
 pub fn cmyk_to_rgb(c: f32, m: f32, y: f32, k: f32) -> [f32; 3] {
-    const S_K: usize = 1;
-    const S_Y: usize = CMYK_GRID;
-    const S_M: usize = CMYK_GRID * CMYK_GRID;
-    const S_C: usize = CMYK_GRID * CMYK_GRID * CMYK_GRID;
-    const SCALE: f32 = (CMYK_GRID - 1) as f32;
+    cmyk_mix([cmyk_part(c, 0), cmyk_part(m, 1), cmyk_part(y, 2), cmyk_part(k, 3)])
+}
 
-    let clamp01 = |v: f32| if v > 0.0 { v.min(1.0) } else { 0.0 };
-    let (sc, sm, sy, sk) = (clamp01(c) * SCALE, clamp01(m) * SCALE, clamp01(y) * SCALE, clamp01(k) * SCALE);
-    // The cell of the lattice: the last node belongs to the cell before it.
-    let cell = |s: f32| (s as usize).min(CMYK_GRID - 2);
-    let (ic, im, iy, ik) = (cell(sc), cell(sm), cell(sy), cell(sk));
-    let mut a = (sc - ic as f32, S_C);
-    let mut b = (sm - im as f32, S_M);
-    let mut d = (sy - iy as f32, S_Y);
-    let mut e = (sk - ik as f32, S_K);
+/// How far apart the nodes of the lattice are along each component.
+const CMYK_STRIDES: [usize; 4] = [CMYK_GRID * CMYK_GRID * CMYK_GRID, CMYK_GRID * CMYK_GRID, CMYK_GRID, 1];
+
+/// Component `i` of a colour in the lattice: how far into its cell it is, and where the cell starts.
+#[inline]
+fn cmyk_part(v: f32, i: usize) -> (f32, usize) {
+    let s = if v > 0.0 { v.min(1.0) } else { 0.0 } * (CMYK_GRID - 1) as f32;
+    // The last node belongs to the cell before it.
+    let cell = (s as usize).min(CMYK_GRID - 2);
+    (s - cell as f32, cell * CMYK_STRIDES[i])
+}
+
+/// The colour whose components are `parts`, one [`cmyk_part`] each.
+#[inline]
+fn cmyk_mix(parts: [(f32, usize); 4]) -> [f32; 3] {
+    let [s_c, s_m, s_y, s_k] = CMYK_STRIDES;
+    let mut a = (parts[0].0, s_c);
+    let mut b = (parts[1].0, s_m);
+    let mut d = (parts[2].0, s_y);
+    let mut e = (parts[3].0, s_k);
 
     // Branchless 5-compare sorting network: a.0 >= b.0 >= d.0 >= e.0.
     let cswap = |p: &mut (f32, usize), q: &mut (f32, usize)| {
@@ -185,11 +193,11 @@ pub fn cmyk_to_rgb(c: f32, m: f32, y: f32, k: f32) -> [f32; 3] {
     cswap(&mut b, &mut e);
     cswap(&mut b, &mut d);
 
-    let i0 = ic * S_C + im * S_M + iy * S_Y + ik * S_K;
+    let i0 = parts[0].1 + parts[1].1 + parts[2].1 + parts[3].1;
     let i1 = i0 + a.1;
     let i2 = i1 + b.1;
     let i3 = i2 + d.1;
-    let i4 = i0 + (S_C + S_M + S_Y + S_K);
+    let i4 = i0 + (s_c + s_m + s_y + s_k);
 
     let (v0, v1, v2, v3, v4) = (cmyk_node(i0), cmyk_node(i1), cmyk_node(i2), cmyk_node(i3), cmyk_node(i4));
     let w0 = 1.0 - a.0;
@@ -207,6 +215,62 @@ pub fn cmyk_to_rgb(c: f32, m: f32, y: f32, k: f32) -> [f32; 3] {
 #[inline]
 fn srgb_gamma(v: f64) -> f64 {
     if v <= 0.0031308 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
+}
+
+/// De componentes de 8 bits a RGB, para filas enteras: lo que depende de un componente solo está ya
+/// hecho para sus 256 valores. Da lo mismo que [`ColorSpace::to_rgb`], hasta el último bit.
+pub struct Bytes(Known);
+
+enum Known {
+    Cmyk(Box<[[(f32, usize); 256]; 4]>),
+    IccRgb { tone: Box<[[f32; 256]; 3]>, to_linear: [[f32; 3]; 3] },
+}
+
+impl Bytes {
+    /// El componente `i` de valor `v` es `lo[i] + v * step[i]`. `None`: no hay atajo para `cs`.
+    pub fn new(cs: &ColorSpace, lo: &[f32], step: &[f32]) -> Option<Bytes> {
+        let n = cs.ncomp();
+        if lo.len() < n || step.len() < n {
+            return None;
+        }
+        let value = |i: usize, v: usize| lo[i] + v as u32 as f32 * step[i];
+        Some(Bytes(match cs {
+            ColorSpace::Cmyk => Known::Cmyk(Box::new(std::array::from_fn(|i| std::array::from_fn(|v| cmyk_part(value(i, v), i))))),
+            ColorSpace::IccRgb { tone, to_linear } => Known::IccRgb {
+                tone: Box::new(std::array::from_fn(|i| std::array::from_fn(|v| icc::at(&tone[i], value(i, v))))),
+                to_linear: *to_linear,
+            },
+            _ => return None,
+        }))
+    }
+
+    /// Los píxeles de `raw`, cada uno por `f`, detrás de lo que haya en `out`.
+    pub fn row<T: Copy + Default>(&self, raw: &[u8], out: &mut Vec<T>, f: impl Fn([f32; 3]) -> [T; 3]) {
+        fn each<const N: usize, T: Copy + Default>(raw: &[u8], out: &mut Vec<T>, f: impl Fn(&[u8; N]) -> [T; 3]) {
+            let raw = raw.as_chunks::<N>().0;
+            let from = out.len();
+            out.resize(from + raw.len() * 3, T::default());
+            // Lo liso es corriente, y vale lo del píxel de al lado.
+            let mut last: Option<(&[u8; N], [T; 3])> = None;
+            for (to, px) in out[from..].as_chunks_mut::<3>().0.iter_mut().zip(raw) {
+                *to = match last {
+                    Some((was, v)) if was == px => v,
+                    _ => f(px),
+                };
+                last = Some((px, *to));
+            }
+        }
+        match &self.0 {
+            Known::Cmyk(t) => each::<4, T>(raw, out, |px| f(cmyk_mix(std::array::from_fn(|i| t[i][px[i] as usize])))),
+            Known::IccRgb { tone, to_linear } => {
+                let table = srgb_table();
+                each::<3, T>(raw, out, |px| {
+                    let c: [f32; 3] = std::array::from_fn(|i| tone[i][px[i] as usize]);
+                    f(to_linear.map(|row| icc::at(table, row[0] * c[0] + row[1] * c[1] + row[2] * c[2])))
+                });
+            }
+        }
+    }
 }
 
 /// The gamma of sRGB, sampled: from linear light to the component.
@@ -666,6 +730,36 @@ mod tests {
         for c in v {
             assert!((c * 255.0 - 145.0).abs() < 1.5, "{c}");
         }
+    }
+
+    #[test]
+    fn por_filas_de_bytes_sale_lo_mismo_hasta_el_ultimo_bit() {
+        use crate::icc::tests::{SRGB, gamma_tag, rgb_profile};
+        let icc = icc_space(&rgb_profile(SRGB, gamma_tag(1.8)), 3).expect("a profile");
+        assert!(matches!(icc, ColorSpace::IccRgb { .. }));
+        let mut seed = 7u32;
+        let mut raw: Vec<u8> = (0..120_000)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        raw.extend([0; 24]);
+        raw.extend([255; 24]);
+        for cs in [&ColorSpace::Cmyk, &icc] {
+            let n = cs.ncomp();
+            for (lo, step) in [(0.0, 1.0 / 255.0), (1.0, -1.0 / 255.0), (-0.5, 0.01), (0.2, 0.0)] {
+                let mut got: Vec<u32> = vec![9];
+                Bytes::new(cs, &[lo; 4], &[step; 4]).expect("a short cut").row(&raw, &mut got, |c| c.map(f32::to_bits));
+                let want = raw.chunks_exact(n).flat_map(|px| {
+                    let c: Vec<f32> = px.iter().map(|&v| lo + v as f32 * step).collect();
+                    cs.to_rgb(&c).map(f32::to_bits)
+                });
+                assert!(got.into_iter().eq([9].into_iter().chain(want)));
+            }
+        }
+        assert!(Bytes::new(&ColorSpace::Rgb, &[0.0; 3], &[1.0; 3]).is_none());
+        assert!(Bytes::new(&ColorSpace::Cmyk, &[0.0; 3], &[1.0; 3]).is_none());
     }
 
     #[test]
