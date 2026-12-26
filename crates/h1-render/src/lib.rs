@@ -8,6 +8,7 @@ pub mod content;
 mod digits;
 pub use h1_color::function;
 pub mod interp;
+mod layer;
 pub mod page;
 pub use h1_ps as ps;
 pub mod region;

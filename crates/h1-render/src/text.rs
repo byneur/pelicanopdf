@@ -670,18 +670,18 @@ impl<'a> Interp<'a> {
 
     fn paint_shown(&mut self, cx: Show) {
         let stroke = !cx.outline_path.is_empty();
+        // Letters filled and stroked are one object too, like a path.
+        let how = if cx.filling && stroke { self.together(&cx.ctm) } else { Together::Apart };
         let mut fill = None;
         if cx.filling {
-            if !stroke && self.leaves_for_later() {
+            if how == Together::Apart && self.leaves_for_later(false) {
                 // Nothing else is painted with them: their shape can wait.
-                self.paint_later(cx.later);
+                self.paint_later(cx.later, false);
             } else {
                 cx.later.feed(&mut self.raster);
                 fill = Some(self.letters());
             }
         }
-        // Letters filled and stroked are one object too, like a path.
-        let how = if fill.is_some() && stroke { self.together(&cx.ctm) } else { Together::Apart };
         let both = if how == Together::Group { self.begin_both(self.inked(&cx.outline_path, &cx.ctm, cx.lim)) } else { None };
         let mut under = None;
         if let Some(cov) = fill {
@@ -691,7 +691,10 @@ impl<'a> Interp<'a> {
                 self.paint(cov, false, 1.0);
             }
         }
-        if stroke {
+        if stroke && how == Together::Apart && self.leaves_for_later(true) {
+            let line = Self::line_for(&self.t.gs.line, &cx.ctm, self.os * self.dev).into_owned();
+            self.paint_later(Later::stroke(cx.lim, cx.outline_path, line, cx.ctm), true);
+        } else if stroke {
             let lim = if both.is_some() { self.reach() } else { cx.lim };
             let finest = self.dash_finest(&cx.outline_path, &cx.ctm, lim);
             let mut line = Self::line_for(&self.t.gs.line, &cx.ctm, self.os * self.dev);

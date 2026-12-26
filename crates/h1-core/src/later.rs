@@ -7,6 +7,7 @@ use std::sync::Arc;
 use crate::geom::{IRect, Matrix, Rect};
 use crate::path::Path;
 use crate::raster::{FillRule, Raster, Shape};
+use crate::stroke::{StrokeStyle, reach, stroke_into};
 
 /// Pixels added around the box of the outlines for [`Later::bounds`]: the points of a curve are
 /// worked out from those of its box, and may come out a hair beyond them.
@@ -17,6 +18,8 @@ pub struct Later {
     lim: IRect,
     rule: FillRule,
     parts: Vec<(Arc<Path>, Matrix)>,
+    /// The pen the parts are stroked with, if they are not filled.
+    pen: Option<StrokeStyle>,
     /// A box that holds the points of them all, on the device: x0, y0, x1, y1.
     hull: [f64; 4],
     /// About how many bytes the shape will be.
@@ -26,7 +29,25 @@ pub struct Later {
 impl Later {
     /// A shape of the pixels of `lim`, with nothing in it yet.
     pub fn new(lim: IRect, rule: FillRule) -> Later {
-        Later { lim, rule, parts: Vec::new(), hull: [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], bytes: size_of::<Shape>() }
+        Later { lim, rule, parts: Vec::new(), pen: None, hull: [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], bytes: size_of::<Shape>() }
+    }
+
+    /// El trazo de `path` con un plumín que no hace rayas: son las que obligan a contar, y a veces
+    /// a aclarar el color, antes de seguir.
+    pub fn stroke(lim: IRect, path: Path, style: StrokeStyle, m: Matrix) -> Later {
+        debug_assert!(style.dash.is_empty());
+        let b = m.transform_rect(&path.bounds());
+        let grow = reach(&style, &m);
+        let b = Rect::new(b.x0 - grow, b.y0 - grow, b.x1 + grow, b.y1 + grow);
+        // Lo que no se puede medir puede estar en cualquier parte.
+        let known = [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite());
+        let b = if known { b } else { Rect::new(lim.x0 as f64, lim.y0 as f64, lim.x1 as f64, lim.y1 as f64) };
+        let mut later = Later::new(lim, FillRule::NonZero);
+        later.pen = Some(style);
+        later.add(Arc::new(path), m, &b);
+        // Tiene dos lados.
+        later.bytes = later.bytes.saturating_mul(2);
+        later
     }
 
     /// Adds an outline. `b` is a box that holds its points once `m` has taken them to the device.
@@ -62,7 +83,13 @@ impl Later {
     pub fn feed(&self, r: &mut Raster) {
         r.begin(self.lim);
         for (path, m) in &self.parts {
-            path.fill_into(m, r);
+            match &self.pen {
+                None => path.fill_into(m, r),
+                Some(pen) => {
+                    let tint = stroke_into(path, pen, m, r);
+                    debug_assert!(tint == 1.0);
+                }
+            }
         }
     }
 
@@ -181,6 +208,46 @@ mod tests {
         }
         // Every kind turns up.
         assert!(some > 2000 && none > 20 && whole > 100, "{some} shapes, {none} empty, {whole} in sight");
+    }
+
+    #[test]
+    fn un_trazo_para_luego_es_el_de_ahora_y_no_se_sale_de_lo_dicho() {
+        use crate::stroke::{Cap, Join};
+        let mut rng = Rng(0x1357_9bdf_0246_8ace);
+        let (mut now, mut then) = (Raster::new(), Raster::new());
+        let (mut some, mut none) = (0, 0);
+        for case in 0..3000 {
+            let lim = IRect { x0: (rng.next() * 20.0) as i32, y0: (rng.next() * 20.0) as i32, x1: 40 + (rng.next() * 60.0) as i32, y1: 40 + (rng.next() * 60.0) as i32 };
+            let path = blob(&mut rng, case % 3 != 0);
+            let s = if case % 7 == 0 { 0.1 + rng.next() * 2.0 } else { 2.0 + rng.next() * 40.0 };
+            let (turn, lean, flat) = if case % 2 == 0 { (rng.next() - 0.5, rng.next() - 0.5, 0.05 + rng.next()) } else { (0.0, 0.0, 1.0) };
+            let m = Matrix::new(s, turn * s, lean * s, -s * flat, rng.next() * 140.0 - 20.0, rng.next() * 140.0 - 20.0);
+            let style = StrokeStyle {
+                // Sin ancho, finos, y tan gordos que tapan todo.
+                width: match case % 5 { 0 => 0.0, 1 => 10.0 * rng.next(), _ => 0.2 * rng.next() },
+                cap: [Cap::Butt, Cap::Square, Cap::Round][case % 3],
+                join: [Join::Miter, Join::Round, Join::Bevel, Join::Miter][case % 4],
+                miter_limit: 1.0 + rng.next() * 20.0,
+                ..StrokeStyle::default()
+            };
+            now.begin(lim);
+            assert_eq!(stroke_into(&path, &style, &m, &mut now), 1.0);
+            let want = now.finish_shape(FillRule::NonZero);
+            let later = Later::stroke(lim, path, style, m);
+            let (got, told) = (later.make(&mut then), later.bounds());
+            assert!(told.is_empty() || told.x0 >= lim.x0 && told.y0 >= lim.y0 && told.x1 <= lim.x1 && told.y1 <= lim.y1);
+            match (&want, &got) {
+                (None, None) => none += 1,
+                (Some(a), Some(b)) => {
+                    some += 1;
+                    let bb = b.bounds();
+                    assert!(told.x0 <= bb.x0 && told.y0 <= bb.y0 && told.x1 >= bb.x1 && told.y1 >= bb.y1, "{case}: {bb:?} fuera de {told:?}");
+                    assert_eq!(rows(a), rows(b), "{case}");
+                }
+                _ => panic!("{case}"),
+            }
+        }
+        assert!(some > 1000 && none > 20, "{some} {none}");
     }
 
     #[test]

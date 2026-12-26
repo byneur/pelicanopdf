@@ -1549,16 +1549,18 @@ impl<'a> Interp<'a> {
         }
     }
 
-    /// Whether what is filled with the fill colour of the state can be left for the canvas to work
+    /// Whether what is filled, or stroked, with the colour of the state can be left for the canvas to work
     /// out: it records, and the colour is a plain one, which needs not know where the shape is.
-    pub(crate) fn leaves_for_later(&self) -> bool {
-        self.t.canvas.taping() && self.t.gs.fill.pattern.is_none()
+    pub(crate) fn leaves_for_later(&self, stroke: bool) -> bool {
+        let gs = &self.t.gs;
+        self.t.canvas.taping() && if stroke { gs.stroke.pattern.is_none() && gs.line.dash.is_empty() } else { gs.fill.pattern.is_none() }
     }
 
-    /// Paints with the fill colour of the state letters whose shape is still to be worked out. Only
-    /// while [`Interp::leaves_for_later`].
-    pub(crate) fn paint_later(&mut self, later: h1_core::later::Later) {
-        let (rgb, alpha) = (self.t.gs.fill.rgb, self.t.gs.fill_alpha);
+    /// Paints with the fill or stroke colour of the state letters whose shape is still to be worked
+    /// out. Only while [`Interp::leaves_for_later`].
+    pub(crate) fn paint_later(&mut self, later: h1_core::later::Later, stroke: bool) {
+        let gs = &self.t.gs;
+        let (rgb, alpha) = if stroke { (gs.stroke.rgb, gs.stroke_alpha) } else { (gs.fill.rgb, gs.fill_alpha) };
         let mask = self.current_mask();
         let p = Paint { src: Source::Solid(rgb), alpha, blend: self.t.gs.blend, smask: mask.as_ref() };
         self.t.canvas.fill_later(later, &self.t.gs.clip, &p);
@@ -1844,7 +1846,7 @@ impl<'a> Interp<'a> {
         } else {
             let mut canvas = Canvas::transparent(rect);
             if luminosity {
-                canvas.layers[0].px.as_chunks_mut::<4>().0.fill(ground);
+                canvas.layers[0].px_mut().as_chunks_mut::<4>().0.fill(ground);
             }
             (canvas, rect, ms.ctm)
         };
@@ -1864,7 +1866,7 @@ impl<'a> Interp<'a> {
         let data: Vec<f32> = if taped {
             canvas.into_plane(ground, value)?
         } else {
-            canvas.layers[0].px.as_chunks::<4>().0.iter().map(value).collect()
+            canvas.layers[0].px().as_chunks::<4>().0.iter().map(value).collect()
         };
         Some(Arc::new(SoftMask { rect, data, outside }))
     }
@@ -1950,7 +1952,7 @@ impl<'a> Interp<'a> {
                         }
                     }
                 });
-                let tex = Arc::new(Tex::new(&canvas.layers[0].px, tw as usize, th as usize, true));
+                let tex = Arc::new(Tex::new(canvas.layers[0].px(), tw as usize, th as usize, true));
                 if !self.stopped {
                     self.cache.bytes += tex.bytes();
                     self.cache.trim();

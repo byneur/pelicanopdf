@@ -72,7 +72,7 @@ pub(crate) fn lay_cell(acc: &mut [f32], region: IRect, src: &Layer, edge: &Cov, 
             if edge.row(y).is_empty() {
                 continue;
             }
-            let from = &src.px[(y - src.rect.y0) as usize * src.w * 4..][..src.w * 4];
+            let from = &src.px()[(y - src.rect.y0) as usize * src.w * 4..][..src.w * 4];
             let to = &mut acc[(y - region.y0) as usize * w * 4..][..w * 4];
             lay_row(edge, y, from, src.rect.x0, to, region.x0, additive);
         }
@@ -528,22 +528,22 @@ mod tests {
         // Put off, and painted when they are asked for: those of no opacity are not even kept.
         let mut c = Canvas::listing(rect);
         paint(&mut c, 6, Blend::Normal, false);
-        assert!(c.layers[0].px.is_empty());
+        assert!(c.layers[0].px().is_empty());
         let fills = c.take_listed().expect("put off");
         assert_eq!(fills.len(), 4);
-        assert!(same(&Canvas::of_listed(rect, fills).layers[0].px, &direct(6, Blend::Normal, false).layers[0].px));
+        assert!(same(&Canvas::of_listed(rect, fills).layers[0].px(), &direct(6, Blend::Normal, false).layers[0].px()));
         // Painted as soon as anything else comes: other paint, paint laid another way, or more
         // fills than are worth keeping.
         for (light, blend, then) in [(6, Blend::Normal, true), (0, Blend::Normal, true), (3, Blend::Multiply, false), (60, Blend::Normal, false)] {
             let mut c = Canvas::listing(rect);
             paint(&mut c, light, blend, then);
             assert!(c.take_listed().is_none(), "{light} {then}");
-            assert!(same(&c.layers[0].px, &direct(light, blend, then).layers[0].px), "{light} {then}");
+            assert!(same(c.layers[0].px(), &direct(light, blend, then).layers[0].px()), "{light} {then}");
         }
         // Nothing at all painted is nothing put off, and a canvas with nothing on it.
         let mut c = Canvas::listing(rect);
         assert!(c.take_listed().is_some_and(|f| f.is_empty()));
-        assert!(Canvas::of_listed(rect, Vec::new()).layers[0].px.iter().all(|&v| v == 0.0));
+        assert!(Canvas::of_listed(rect, Vec::new()).layers[0].px().iter().all(|&v| v == 0.0));
     }
 
     /// A fill with a colour for each pixel is the same whether the threads share its rows or one
@@ -563,7 +563,7 @@ mod tests {
                 for alpha in [1.0, 0.4] {
                     c.fill_with_cov(&cov, rect, None, &Paint { src: Source::Shader(&wave), alpha, blend: Blend::Normal, smask: None });
                 }
-                let mut want = vec![0.0f32; c.layers[0].px.len()];
+                let mut want = vec![0.0f32; c.layers[0].px().len()];
                 let mut made = Vec::new();
                 for alpha in [1.0, 0.4] {
                     for y in rect.y0..rect.y1 {
@@ -581,7 +581,7 @@ mod tests {
                         }
                     }
                 }
-                assert!(same(&c.layers[0].px, &want), "{w}x{h} {shows}");
+                assert!(same(c.layers[0].px(), &want), "{w}x{h} {shows}");
             }
         }
     }

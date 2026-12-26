@@ -9,6 +9,8 @@
 //! sparse coverage mask ([`Cov`]) plus a colour source, so the work done is
 //! proportional to what is actually covered.
 
+pub use crate::layer::Layer;
+use crate::layer::Stretch;
 use std::sync::Arc;
 
 use h1_core::cov::{Cov, Span};
@@ -341,39 +343,6 @@ impl Mask {
     }
 }
 
-pub struct Layer {
-    pub rect: IRect,
-    pub w: usize,
-    /// Premultiplied RGBA.
-    pub px: Vec<f32>,
-    pub isolated: bool,
-    pub knockout: bool,
-    /// Alpha contributed by the group's own elements (non-isolated groups
-    /// that are not composited with plain Normal blending).
-    pub ga: Option<Vec<f32>>,
-    /// Initial backdrop of a non-isolated knockout group.
-    pub backdrop: Option<Vec<f32>>,
-}
-
-impl Layer {
-    pub fn new(rect: IRect) -> Layer {
-        let w = rect.width().max(0) as usize;
-        let h = rect.height().max(0) as usize;
-        Layer { rect, w, px: vec![0.0; w * h * 4], isolated: true, knockout: false, ga: None, backdrop: None }
-    }
-
-    #[inline]
-    fn offset(&self, x: i32, y: i32) -> usize {
-        ((y - self.rect.y0) as usize * self.w + (x - self.rect.x0) as usize) * 4
-    }
-
-    #[inline]
-    pub fn pixel(&self, x: i32, y: i32) -> [f32; 4] {
-        let o = self.offset(x, y);
-        [self.px[o], self.px[o + 1], self.px[o + 2], self.px[o + 3]]
-    }
-}
-
 /// Parameters of one paint operation.
 pub struct Paint<'a> {
     pub src: Source<'a>,
@@ -518,7 +487,7 @@ impl Canvas {
     /// A canvas with an opaque white page of `w × h` pixels.
     pub fn new(w: i32, h: i32) -> Canvas {
         let mut base = Layer::new(IRect { x0: 0, y0: 0, x1: w, y1: h });
-        base.px.fill(1.0);
+        base.px_mut().fill(1.0);
         Canvas { layers: vec![base], scratch: Scratch::default(), probe: None, behind: None, clip_cache: None, clip_marks: Marks::default(), seams: None, seams_on: (0, IRect::EMPTY), tape: None, listing: None }
     }
 
@@ -578,13 +547,9 @@ impl Canvas {
         self.listing = None;
         self.layers.truncate(1);
         if self.layers.is_empty() {
-            self.layers.push(Layer::new(IRect { x0: 0, y0: 0, x1: 0, y1: 0 }));
+            self.layers.push(Layer::unmade(IRect::EMPTY));
         }
-        let l = &mut self.layers[0];
-        l.rect = rect;
-        l.w = rect.width().max(0) as usize;
-        l.px.clear();
-        l.px.resize(l.w * rect.height().max(0) as usize * 4, 0.0);
+        self.layers[0].renew(rect);
         self.probe = None;
         self.behind = None;
         self.clip_cache = None;
@@ -627,17 +592,7 @@ impl Canvas {
         }
         let front = self.layers.pop().unwrap();
         let base = self.layers.last_mut().unwrap();
-        for (d, s) in base.px.chunks_exact_mut(4).zip(front.px.chunks_exact(4)) {
-            let a = s[3];
-            if a >= 1.0 {
-                d.copy_from_slice(s);
-            } else if a > 0.0 {
-                let k = 1.0 - a;
-                for j in 0..4 {
-                    d[j] = d[j] * k + s[j];
-                }
-            }
-        }
+        base.lay(&front);
     }
 
     /// A canvas whose bottom layer is transparent (pattern cells, masks).
@@ -648,8 +603,8 @@ impl Canvas {
     /// A canvas like [`Canvas::transparent`] that puts off the fills of paint that can wait, for
     /// as long as nothing else is done to it: [`Canvas::take_listed`] gives them if that was all.
     pub(crate) fn listing(rect: IRect) -> Canvas {
-        let mut c = Canvas::transparent(IRect { x0: rect.x0, y0: rect.y0, x1: rect.x0, y1: rect.y0 });
-        (c.layers[0].rect, c.layers[0].w) = (rect, rect.width().max(0) as usize);
+        let mut c = Canvas::transparent(IRect::EMPTY);
+        c.layers[0] = Layer::unmade(rect);
         c.listing = Some(Vec::new());
         c
     }
@@ -671,8 +626,7 @@ impl Canvas {
     /// canvas that paints at once, and what is on it is what would be had it always been one.
     fn settle(&mut self) {
         let Some(fills) = self.listing.take() else { return };
-        let l = &mut self.layers[0];
-        l.px = vec![0.0; l.w * l.rect.height().max(0) as usize * 4];
+        self.layers[0].make();
         for f in &fills {
             self.fill_with_cov(&f.cov, f.lim, None, &Paint { src: Source::Shader(&f.shader), alpha: f.alpha, blend: Blend::Normal, smask: None });
         }
@@ -719,7 +673,7 @@ impl Canvas {
         for r in 0..h {
             let y = rect.y0 + r as i32;
             let row_off = r * w;
-            let px_row = &mut layer.px[row_off * 4..(row_off + w) * 4];
+            let px_row = layer.span(rect.x0, y, w);
             let acc_row = &acc[row_off..row_off + w];
             for (d, s) in px_row.chunks_exact_mut(4).zip(acc_row) {
                 let a = s[3];
@@ -770,7 +724,7 @@ impl Canvas {
         for r in (lim.y0 - rect.y0) as usize..(lim.y1 - rect.y0) as usize {
             let at = r * w + across.start..r * w + across.end;
             let veils = &veils[at.clone()];
-            for (d, v) in layer.px[at.start * 4..at.end * 4].chunks_exact_mut(4).zip(veils) {
+            for (d, v) in layer.span(lim.x0, rect.y0 + r as i32, across.len()).chunks_exact_mut(4).zip(veils) {
                 let reached = v[3] + v[7];
                 if reached > 0.0 {
                     // What no coat reached stays as it was.
@@ -805,7 +759,7 @@ impl Canvas {
         for r in (lim.y0 - rect.y0) as usize..(lim.y1 - rect.y0) as usize {
             let at = r * w + across.start..r * w + across.end;
             let sums = &sums[at.clone()];
-            for (d, s) in layer.px[at.start * 4..at.end * 4].chunks_exact_mut(4).zip(sums) {
+            for (d, s) in layer.span(lim.x0, rect.y0 + r as i32, across.len()).chunks_exact_mut(4).zip(sums) {
                 if s[4] > 0.0 {
                     let rest = (1.0 - s[4]).max(0.0);
                     for j in 0..4 {
@@ -1135,8 +1089,7 @@ impl Canvas {
                 // What lies outside the clip is not known.
                 let before = if whole == cx0 { Some(1.0) } else { (cx0 > lim.x0).then_some(0.0) };
                 let e = Edge { y, x0: cx0, cov: &v[(cx0 - x0) as usize..(cx1 - x0) as usize], before, coat };
-                let o = layer.offset(cx0, y);
-                let px = &mut layer.px[o..o + e.cov.len() * 4];
+                let px = layer.span(cx0, y, e.cov.len());
                 let Some((row, _)) = &open else {
                     return Probe::lay::<false>(probe.as_deref_mut(), seams, &e, 0, e.cov.len(), px, covers);
                 };
@@ -1226,15 +1179,12 @@ impl Canvas {
         // What a group inside a knockout group sees behind it is what that group began with, and
         // not what was painted in it since: nothing at all, when that group is isolated.
         let isolated = isolated || (parent.knockout && parent.backdrop.is_none());
-        let behind = if parent.knockout { parent.backdrop.as_ref().unwrap_or(&parent.px) } else { &parent.px };
         l.isolated = isolated;
         l.knockout = knockout;
         if !isolated {
             let w = l.w;
             for y in rect.y0..rect.y1 {
-                let so = parent.offset(rect.x0, y);
-                let d = l.offset(rect.x0, y);
-                l.px[d..d + w * 4].copy_from_slice(&behind[so..so + w * 4]);
+                l.span(rect.x0, y, w).copy_from_slice(parent.behind(rect.x0, y, w));
             }
             // A parent that keeps its own alpha needs the child's exactly: guessing it from the
             // coverage would turn an empty group under a soft mask into paint. A knockout parent
@@ -1243,7 +1193,7 @@ impl Canvas {
                 l.ga = Some(vec![0.0; l.w * rect.height().max(0) as usize]);
             }
             if knockout {
-                l.backdrop = Some(l.px.clone());
+                l.backdrop = Some(l.px().to_vec());
             }
         }
         self.layers.push(l);
@@ -1334,10 +1284,9 @@ impl Canvas {
             if let Some(m) = smask {
                 m.mul_row(y, lim.x0, cov);
             }
-            let so = child.offset(lim.x0, y);
-            let src = &child.px[so..so + n * 4];
-            let po = parent.offset(lim.x0, y);
-            let gao = (y - parent.rect.y0) as usize * parent.w + (lim.x0 - parent.rect.x0) as usize;
+            let src = child.seen(lim.x0, y, n);
+            let knockout = parent.knockout;
+            let Stretch { px, mut ga, backdrop } = parent.stretch(lim.x0, y, n);
             let cgo = (y - child.rect.y0) as usize * child.w + (lim.x0 - child.rect.x0) as usize;
 
             if child.isolated || child.ga.is_some() {
@@ -1347,7 +1296,7 @@ impl Canvas {
                     // Group colour (straight) and alpha.
                     let (c, ag) = if child.isolated {
                         if s[3] <= 0.0 {
-                            if !parent.knockout {
+                            if !knockout {
                                 continue;
                             }
                             ([0.0; 3], 0.0)
@@ -1358,14 +1307,14 @@ impl Canvas {
                         // Remove the backdrop's contribution (ISO 32000-1, 11.4.8).
                         let ag = child.ga.as_ref().unwrap()[cgo + i];
                         if ag <= 0.0 {
-                            if !parent.knockout {
+                            if !knockout {
                                 continue;
                             }
                             ([0.0; 3], 0.0)
                         } else {
                             // The backdrop the child began with.
-                            let behind = if parent.knockout { parent.backdrop.as_ref().unwrap_or(&parent.px) } else { &parent.px };
-                            let p = &behind[po + i * 4..po + i * 4 + 4];
+                            let behind = if knockout { backdrop.unwrap_or(px) } else { &*px };
+                            let p = &behind[i * 4..i * 4 + 4];
                             let a0 = p[3];
                             let c0 = if a0 > 0.0 { [p[0] / a0, p[1] / a0, p[2] / a0] } else { [0.0; 3] };
                             let an = s[3].max(1e-6);
@@ -1378,10 +1327,10 @@ impl Canvas {
                             (c, ag)
                         }
                     };
-                    let d = &mut parent.px[po + i * 4..po + i * 4 + 4];
-                    let ga = parent.ga.as_mut().map(|g| &mut g[gao + i]);
-                    if parent.knockout {
-                        let bd = parent.backdrop.as_ref().map(|b| [b[po + i * 4], b[po + i * 4 + 1], b[po + i * 4 + 2], b[po + i * 4 + 3]]);
+                    let d = &mut px[i * 4..i * 4 + 4];
+                    let ga = ga.as_mut().map(|g| &mut g[i]);
+                    if knockout {
+                        let bd = backdrop.map(|b| [b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]);
                         let sh = if ag > 0.0 { shape[i] } else { 0.0 };
                         knockout_px(d, ga, bd, c, ag * a / shape[i].max(1e-6), sh, blend);
                     } else {
@@ -1391,7 +1340,6 @@ impl Canvas {
             } else {
                 // Non-isolated, Normal: the layer already holds backdrop and
                 // group together, so the result is a plain interpolation.
-                let d = &mut parent.px[po..po + n * 4];
                 for i in 0..n {
                     let a = cov[i];
                     if a <= 0.0 {
@@ -1399,16 +1347,16 @@ impl Canvas {
                     }
                     for j in 0..4 {
                         let k = i * 4 + j;
-                        d[k] += (src[k] - d[k]) * a;
+                        px[k] += (src[k] - px[k]) * a;
                     }
                 }
-                if let Some(g) = parent.ga.as_mut() {
+                if let Some(g) = ga.as_mut() {
                     // Without the child's own alpha the best estimate is the
                     // change in the parent's alpha; opaque backdrops leave it.
                     for i in 0..n {
                         let a = cov[i];
                         if a > 0.0 {
-                            let v = &mut g[gao + i];
+                            let v = &mut g[i];
                             *v = *v + a - *v * a;
                         }
                     }
@@ -1440,8 +1388,8 @@ impl Canvas {
             return t.finish();
         }
         let base = &self.layers[0];
-        let mut out = vec![0u8; base.px.len() / 4 * 3];
-        rgb8(&base.px, &mut out);
+        let mut out = vec![0u8; base.px().len() / 4 * 3];
+        base.rgb8(&mut out);
         out
     }
 }
@@ -1459,9 +1407,7 @@ pub fn rgb8(px: &[f32], out: &mut [u8]) {
 /// Normal blending of a constant colour: the hot path.
 #[inline(always)]
 fn span_solid_normal(layer: &mut Layer, y: i32, x0: i32, x1: i32, s: Span<'_>, rgb: [f32; 3], alpha: f32) {
-    let o = layer.offset(x0, y);
-    let n = (x1 - x0) as usize;
-    let d = &mut layer.px[o..o + n * 4];
+    let d = layer.span(x0, y, (x1 - x0) as usize);
     let src = [rgb[0], rgb[1], rgb[2], 1.0];
     match s {
         Span::Solid if alpha >= 1.0 => {
@@ -1497,12 +1443,11 @@ fn span_solid_normal(layer: &mut Layer, y: i32, x0: i32, x1: i32, s: Span<'_>, r
 #[allow(clippy::too_many_arguments)]
 fn span_shader_normal(layer: &mut Layer, sc: &mut Scratch, y: i32, x0: i32, x1: i32, s: Span<'_>, sh: &dyn Shader, alpha: f32, until: i32) {
     let n = (x1 - x0) as usize;
-    let o = layer.offset(x0, y);
     let cov = match s {
         Span::Solid => None,
         Span::Aa(v) => Some(v),
     };
-    let dst = &mut layer.px[o..o + n * 4];
+    let dst = layer.span(x0, y, n);
     if cov.is_none() && put_opaque(dst, sh, y, x0, until, alpha) {
         return;
     }
@@ -1540,7 +1485,7 @@ fn rows_abreast(layer: &mut Layer, lim: IRect, ys: std::ops::Range<i32>, cov: &C
         return false;
     }
     let (lw, rect) = (layer.w, layer.rect);
-    let shared = SharedMut::new(&mut layer.px[..]);
+    let shared = SharedMut::new(layer.rows(ys.clone()));
     pool().run(parts, |i| {
         let a = ys.start + (i * most) as i32;
         let b = (a + most as i32).min(ys.end);
@@ -1605,8 +1550,7 @@ fn span_behind(layer: &mut Layer, open: &mut Vec<(i32, i32)>, y: i32, x0: i32, x
     while i < open.len() && open[i].0 < x1 {
         let (a, b) = open[i];
         let (p, q) = (a.max(x0), b.min(x1));
-        let o = layer.offset(p, y);
-        let d = &mut layer.px[o..o + (q - p) as usize * 4];
+        let d = layer.span(p, y, (q - p) as usize);
         match s {
             Span::Solid => {
                 for px in d.chunks_exact_mut(4) {
@@ -1652,10 +1596,8 @@ fn span_behind(layer: &mut Layer, open: &mut Vec<(i32, i32)>, y: i32, x0: i32, x
 
 /// Lays dabs on a layer that holds all their pixels.
 pub(crate) fn dabs(layer: &mut Layer, dabs: &[Dab]) {
-    let (x0, y0, w) = (layer.rect.x0, layer.rect.y0, layer.w);
     for d in dabs {
-        let o = ((d.y - y0) as usize * w + (d.x - x0) as usize) * 4;
-        let Some(p) = layer.px.get_mut(o..o + 4) else { continue };
+        let Some((p, _)) = layer.dot(d.x, d.y) else { continue };
         let k = 1.0 - d.a;
         p[0] = p[0] * k + d.ink[0];
         p[1] = p[1] * k + d.ink[1];
@@ -1667,16 +1609,8 @@ pub(crate) fn dabs(layer: &mut Layer, dabs: &[Dab]) {
 /// Lays dabs on a layer, the page or a group that is not a knockout group, with the blend mode
 /// `blend`: those on its pixels.
 pub(crate) fn dabs_in(layer: &mut Layer, dabs: &[Dab], blend: Blend) {
-    let r = layer.rect;
-    let w = layer.w;
-    let Layer { px, ga, .. } = layer;
     for d in dabs {
-        if d.x < r.x0 || d.x >= r.x1 || d.y < r.y0 || d.y >= r.y1 {
-            continue;
-        }
-        let at = (d.y - r.y0) as usize * w + (d.x - r.x0) as usize;
-        let Some(p) = px.get_mut(at * 4..at * 4 + 4) else { continue };
-        let own = ga.as_mut().and_then(|g| g.get_mut(at));
+        let Some((p, own)) = layer.dot(d.x, d.y) else { continue };
         if blend == Blend::Normal {
             let k = 1.0 - d.a;
             p[0] = p[0] * k + d.ink[0];
@@ -1948,9 +1882,8 @@ fn span_general(layer: &mut Layer, sc: &mut Scratch, y: i32, x0: i32, x1: i32, s
         Source::Solid(c) => c,
         _ => [0.0; 3],
     };
-    let o = layer.offset(x0, y);
-    let gao = (y - layer.rect.y0) as usize * layer.w + (x0 - layer.rect.x0) as usize;
     let knockout = layer.knockout;
+    let Stretch { px, mut ga, backdrop } = layer.stretch(x0, y, n);
     for i in 0..n {
         let (c, mut op) = if shader {
             let q = &sc.src[i * 4..i * 4 + 4];
@@ -1959,10 +1892,10 @@ fn span_general(layer: &mut Layer, sc: &mut Scratch, y: i32, x0: i32, x1: i32, s
             (solid, sc.cov[i])
         };
         let sh = sc.shape[i];
-        let d = &mut layer.px[o + i * 4..o + i * 4 + 4];
-        let ga = layer.ga.as_mut().map(|g| &mut g[gao + i]);
+        let d = &mut px[i * 4..i * 4 + 4];
+        let ga = ga.as_mut().map(|g| &mut g[i]);
         if knockout {
-            let bd = layer.backdrop.as_ref().map(|b| [b[o + i * 4], b[o + i * 4 + 1], b[o + i * 4 + 2], b[o + i * 4 + 3]]);
+            let bd = backdrop.map(|b| [b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]);
             knockout_px(d, ga, bd, c, op, sh, p.blend);
         } else {
             op *= sh;

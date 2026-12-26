@@ -20,7 +20,7 @@ use h1_core::later::Later;
 use h1_core::raster::{Raster, Scratch, Shape};
 use h1_core::sys::{SharedMut, limit, pool};
 
-use crate::canvas::{Blend, Canvas, Chain, Clip, Coat, Paint, Shader, SoftMask, Source, dabs, dabs_in, rgb8};
+use crate::canvas::{Layer, Blend, Canvas, Chain, Clip, Coat, Paint, Shader, SoftMask, Source, dabs, dabs_in, rgb8};
 use crate::clip::{
     ClipNode, ClipWork, Cover, MARK_DEPTH, SampleScan, SpanGrid, clip_samples, collect_step_nodes, commit_span, commit_veil, each_px, intersect_chain_leaf_to_root, intersect_clip_shape,
     intersect_raster_shape, is_descendant,
@@ -201,6 +201,8 @@ pub struct Tape {
     bytes: usize,
     /// The band canvases, once the tape has been played ahead of time.
     kept: Vec<Canvas>,
+    /// Los bordes que hay en cada una de ellas (véase `Seams`).
+    seams: Vec<Seams>,
     /// Never played ahead of time: it is to be appended to another (see [`Tape::append`]).
     held: bool,
     /// The clip of the last operation that painted a whole clip, whose size is in `bytes`.
@@ -378,6 +380,7 @@ impl Tape {
             groups: vec![(IRect { x0: 0, y0: 0, x1: w, y1: h }, false)],
             bytes: 0,
             kept: Vec::new(),
+            seams: Vec::new(),
             held: false,
             clip_seen: 0,
             nested: false,
@@ -1668,7 +1671,7 @@ impl Tape {
         }
         let layer = canvas.top();
         let knockout = layer.knockout;
-        let under = if knockout { layer.backdrop.as_deref() } else { Some(&layer.px[..]) };
+        let under = if knockout { layer.backdrop.as_deref() } else { Some(layer.px()) };
         // What the coats so far come to where that is the same whatever was under them, and what
         // they keep of the alpha of the group and add to it.
         let mut same: Option<[f32; 4]> = None;
@@ -1736,12 +1739,66 @@ impl Tape {
         canvas.composite_grounds(rect, lim, &cw.grounds.sums[..npx]);
     }
 
-    /// Paints the operations of band `i` on its canvas.
-    fn replay(&self, i: usize, canvas: &mut Canvas, ws: &mut Scratch, raster: &mut Raster, cw: &mut ClipWork, seams: &mut Seams) {
-        cw.clear_cache();
-        seams.begin(self.band_rect(i));
+    /// Cuántas de las primeras operaciones de la banda `i` pintan de blanco el papel, que ya lo es:
+    /// en un lienzo sin estrenar sobran, porque donde nada cubre lo que se ve es papel blanco. Muchos
+    /// programas empiezan así todas sus páginas. Solo si lo que va encima se mezcla de la forma normal:
+    /// las demás distinguen un fondo blanco de no tener ninguno.
+    fn whitened(&self, i: usize) -> usize {
         let bin = &self.bins[i];
-        let mut at = 0;
+        let white = |k: &&u32| {
+            **k & DABS == 0
+                && match &self.cmds[**k as usize] {
+                    Cmd::Fill { pen, .. } | Cmd::Shape { pen, .. } | Cmd::Area { pen, .. } => pen.blend == Blend::Normal && matches!(pen.ink, Ink::Solid([1.0, 1.0, 1.0])),
+                    _ => false,
+                }
+        };
+        let n = bin.iter().take_while(white).count();
+        if n == 0 {
+            return 0;
+        }
+        let mut at = n;
+        // De los grupos que no ven lo que tienen debajo da igual lo que lleven dentro.
+        let mut apart = 0u32;
+        let mut mode = Blend::Normal;
+        while at < bin.len() {
+            let k = bin[at];
+            at += 1;
+            if k & DABS != 0 {
+                if k & STORE == 0 {
+                    at += 1;
+                    if apart == 0 && mode != Blend::Normal {
+                        return 0;
+                    }
+                } else if k & MODE != 0 {
+                    mode = Blend::of(k & !(DABS | STORE | MODE));
+                }
+                continue;
+            }
+            let normal = match &self.cmds[k as usize] {
+                Cmd::Push { isolated, .. } => {
+                    apart += 1;
+                    *isolated || apart > 1
+                }
+                Cmd::Pop { blend, .. } => {
+                    apart = apart.saturating_sub(1);
+                    apart > 0 || *blend == Blend::Normal
+                }
+                Cmd::Fill { pen, .. } | Cmd::Shape { pen, .. } | Cmd::Area { pen, .. } => apart > 0 || pen.blend == Blend::Normal,
+                Cmd::Both { pens, .. } => apart > 0 || pens.iter().all(|p| p.blend == Blend::Normal),
+                Cmd::Later { .. } | Cmd::Gone => true,
+            };
+            if !normal {
+                return 0;
+            }
+        }
+        n
+    }
+
+    /// Paints the operations of band `i`, from the one at `at` on, on its canvas.
+    #[allow(clippy::too_many_arguments)]
+    fn replay(&self, i: usize, mut at: usize, canvas: &mut Canvas, ws: &mut Scratch, raster: &mut Raster, cw: &mut ClipWork, seams: &mut Seams) {
+        cw.clear_cache();
+        let bin = &self.bins[i];
         let mut seen = 0;
         let mut clip_seen = 0;
         let mut odd_seen = 0;
@@ -1909,8 +1966,17 @@ impl Tape {
                 })
                 .collect();
         }
+        // Lo que se pinte después puede compartir borde con lo de ahora: cada banda guarda los suyos.
+        let mut seams = std::mem::take(&mut self.seams);
+        if seams.is_empty() {
+            seams.resize_with(n, Seams::default);
+            for (i, s) in seams.iter_mut().enumerate() {
+                s.begin(self.band_rect(i));
+            }
+        }
         {
             let shared = SharedMut::new(&mut kept[..]);
+            let borders = SharedMut::new(&mut seams[..]);
             let me = &*self;
             me.in_time(|| {
                 pool().run(n, |i| {
@@ -1918,15 +1984,16 @@ impl Tape {
                         return;
                     }
                     // SAFETY: every band index is handed out once, so the canvases are disjoint.
-                    let canvas = unsafe { &mut shared.get()[i] };
+                    let (canvas, seams) = unsafe { (&mut shared.get()[i], &mut borders.get()[i]) };
                     WORK.with(|w| {
                         let w = &mut *w.borrow_mut();
-                        me.replay(i, canvas, &mut w.ws, &mut w.raster, &mut w.clip, &mut w.seams);
+                        me.replay(i, 0, canvas, &mut w.ws, &mut w.raster, &mut w.clip, seams);
                     });
                 })
             });
         }
         self.kept = kept;
+        self.seams = seams;
         self.cmds.clear();
         for b in &mut self.bins {
             b.clear();
@@ -1953,7 +2020,7 @@ impl Tape {
     /// Gives a canvas just reset what there is before anything is painted.
     fn lay_ground(&self, c: &mut Canvas) {
         if let Some(g) = self.ground {
-            c.layers[0].px.as_chunks_mut::<4>().0.fill(g);
+            c.layers[0].px_mut().as_chunks_mut::<4>().0.fill(g);
         }
     }
 
@@ -1976,7 +2043,7 @@ impl Tape {
             // SAFETY: the bands are disjoint row ranges of the output.
             let dst = unsafe { &mut shared.get()[r.y0 as usize * wide..r.y1 as usize * wide] };
             let put = |c: &Canvas, dst: &mut [f32]| {
-                for (o, p) in dst.iter_mut().zip(c.layers[0].px.as_chunks::<4>().0) {
+                for (o, p) in dst.iter_mut().zip(c.layers[0].px().as_chunks::<4>().0) {
                     *o = f(p);
                 }
             };
@@ -1989,7 +2056,8 @@ impl Tape {
                     let w = &mut *w.borrow_mut();
                     w.canvas.reset(r);
                     me.lay_ground(&mut w.canvas);
-                    me.replay(i, &mut w.canvas, &mut w.ws, &mut w.raster, &mut w.clip, &mut w.seams);
+                    w.seams.begin(me.band_rect(i));
+                    me.replay(i, 0, &mut w.canvas, &mut w.ws, &mut w.raster, &mut w.clip, &mut w.seams);
                     put(&w.canvas, dst);
                 });
             }
@@ -2021,11 +2089,11 @@ impl Tape {
         }
         let band_bytes = stride * (self.rows as usize / k);
         let wide = self.w as usize;
-        let rgb = move |px: &[f32], dst: &mut [u8]| {
+        let rgb = move |page: &Layer, dst: &mut [u8]| {
             if k == 1 {
-                rgb8(px, dst);
+                page.rgb8(dst);
             } else {
-                reduce(px, wide, k, dst);
+                reduce(page.px(), wide, k, dst);
             }
         };
         {
@@ -2039,8 +2107,11 @@ impl Tape {
                 let b = (a + band_bytes).min(all.len());
                 let dst = &mut all[a..b];
                 if !me.kept.is_empty() {
-                    rgb(&me.kept[i].layers[0].px, dst);
-                } else if me.bins[i].is_empty() {
+                    rgb(&me.kept[i].layers[0], dst);
+                    return;
+                }
+                let from = me.whitened(i);
+                if from == me.bins[i].len() {
                     dst.fill(255);
                 } else {
                     WORK.with(|w| {
@@ -2052,10 +2123,11 @@ impl Tape {
                                 w.canvas.watch();
                             }
                         }
-                        me.replay(i, &mut w.canvas, &mut w.ws, &mut w.raster, &mut w.clip, &mut w.seams);
+                        w.seams.begin(me.band_rect(i));
+                        me.replay(i, from, &mut w.canvas, &mut w.ws, &mut w.raster, &mut w.clip, &mut w.seams);
                         me.met.fetch_add(w.canvas.met(), Ordering::Relaxed);
                         let _p = h1_core::prof!("band.rgb8");
-                        rgb(&w.canvas.layers[0].px, dst);
+                        rgb(&w.canvas.layers[0], dst);
                     });
                 }
             });
@@ -2246,6 +2318,72 @@ mod tests {
             (lo, hi) = ([lo[0].min(q.x), lo[1].min(q.y)], [hi[0].max(q.x), hi[1].max(q.y)]);
         }
         Rect::new(lo[0], lo[1], hi[0], hi[1])
+    }
+
+    /// Una página que empieza pintándose de blanco es, a un nivel como mucho, la que no lo hace, se
+    /// pinte lo que se pinte después.
+    #[test]
+    fn pintar_de_blanco_el_papel_no_se_nota() {
+        let mut rng = Rng(0x0dd0_5eed_1234_5678);
+        let (w, h) = (90, 70);
+        let (mut saved, mut kept) = (0, 0);
+        for case in 0..400 {
+            let mut tapes = [Tape::new(w, h), Tape::new(w, h)];
+            let mut raster = Raster::new();
+            let page = Clip::rect(IRect { x0: 0, y0: 0, x1: w, y1: h });
+            let mut open = 0;
+            for k in 0..10 {
+                let at = |rng: &mut Rng| (rng.next() * 100.0 - 5.0, rng.next() * 80.0 - 5.0);
+                let (a, b, c) = (at(&mut rng), at(&mut rng), at(&mut rng));
+                let mut path = Path::new();
+                path.move_to(a.0, a.1);
+                if k < 2 {
+                    path.line_to(b.0, a.1);
+                    path.line_to(b.0, b.1);
+                    path.line_to(a.0, b.1);
+                } else {
+                    path.line_to(b.0, b.1);
+                    path.line_to(c.0, c.1);
+                }
+                path.close();
+                let rgb = if k < 2 { [1.0; 3] } else { [rng.next() as f32, rng.next() as f32, rng.next() as f32] };
+                let blend = match (k, case % 4) {
+                    (0 | 1, _) | (_, 0 | 1) => Blend::Normal,
+                    _ => [Blend::Normal, Blend::Multiply, Blend::Screen, Blend::Difference][(rng.next() * 4.0) as usize],
+                };
+                let alpha = if rng.next() < 0.5 { 1.0 } else { rng.next() as f32 };
+                let group = case % 2 == 1 && k >= 2 && rng.next() < 0.3;
+                let isolated = rng.next() < 0.7;
+                for (j, t) in tapes.iter_mut().enumerate() {
+                    if group && open == 0 {
+                        t.push(IRect { x0: 0, y0: 0, x1: w, y1: h }, isolated, false, true);
+                    }
+                    raster.begin(IRect { x0: 0, y0: 0, x1: w, y1: h });
+                    path.fill_into(&Matrix::IDENTITY, &mut raster);
+                    let Some(mut shape) = raster.finish_shape(FillRule::NonZero) else { continue };
+                    // Dos bordes que casi casan se redondean a que casen, y aquí estorba.
+                    shape.lone = true;
+                    // El segundo no reconoce el blanco: es otro por muy poco.
+                    let rgb = if k < 2 && j == 1 { [1.0 - f32::EPSILON; 3] } else { rgb };
+                    t.shape(shape, &page, &Paint { src: Source::Solid(rgb), alpha, blend, smask: None });
+                    if group && open == 1 {
+                        t.pop(&page, 0.7, blend, None);
+                    }
+                }
+                open = if group { 1 - open } else { open };
+            }
+            if open == 1 {
+                tapes.iter_mut().for_each(|t| t.pop(&page, 1.0, Blend::Normal, None));
+            }
+            tapes[0].ripen();
+            for i in 0..tapes[0].bins.len() {
+                if tapes[0].whitened(i) > 0 { saved += 1 } else { kept += 1 }
+            }
+            let [a, b] = tapes.map(Tape::finish);
+            let far = a.iter().zip(&b).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
+            assert!(far <= 1, "{case}: {far}");
+        }
+        assert!(saved > 200 && kept > 200, "{saved} {kept}");
     }
 
     #[test]

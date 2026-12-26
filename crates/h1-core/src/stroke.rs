@@ -985,9 +985,18 @@ fn pen(style: &StrokeStyle, m: &Matrix) -> Option<(f64, f64)> {
     Some((hw, hw * max_scale))
 }
 
+/// Hasta dónde llega como mucho, en píxeles, el trazo de una línea a su alrededor.
+pub fn reach(style: &StrokeStyle, m: &Matrix) -> f64 {
+    pen(style, m).map_or(0.0, |(_, hw_dev)| grown(style, hw_dev))
+}
+
+fn grown(style: &StrokeStyle, hw_dev: f64) -> f64 {
+    hw_dev * style.miter_limit.max(1.5) + 2.0
+}
+
 /// The visible area grown by all that a pen that wide may reach.
 fn guard_of(style: &StrokeStyle, hw_dev: f64, clip: IRect) -> Rect {
-    let grow = hw_dev * style.miter_limit.max(1.5) + 2.0;
+    let grow = grown(style, hw_dev);
     Rect::new(clip.x0 as f64 - grow, clip.y0 as f64 - grow, clip.x1 as f64 + grow, clip.y1 as f64 + grow)
 }
 

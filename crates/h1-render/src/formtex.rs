@@ -177,7 +177,7 @@ impl<'a> Interp<'a> {
                 if self.stopped {
                     return true;
                 }
-                let t = Arc::new(Tex::new(&canvas.layers[0].px, tw as usize, th as usize, false));
+                let t = Arc::new(Tex::new(canvas.layers[0].px(), tw as usize, th as usize, false));
                 self.cache.bytes += t.bytes();
                 self.cache.trim();
                 // The entry may have gone in the meantime (nested textures, a trimmed cache).
