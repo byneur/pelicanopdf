@@ -34,6 +34,8 @@ mod formtex;
 mod image;
 #[path = "lod.rs"]
 mod lod;
+#[path = "lone.rs"]
+mod lone;
 #[path = "text.rs"]
 mod text;
 pub(crate) use exec::heavy;
@@ -1397,6 +1399,16 @@ impl<'a> Interp<'a> {
                 if region.is_empty() {
                     return;
                 }
+                let mut cov = cov;
+                if let Pattern::Tiling(t) = &*pat
+                    && alpha == 1.0
+                    && blend == Blend::Normal
+                {
+                    match self.paint_cell(t, cov, region) {
+                        Some(c) => cov = c,
+                        None => return,
+                    }
+                }
                 if let Some(sh) = self.pattern_shader(&pat, rgb, region) {
                     let p = Paint { src: Source::Shader(&sh), alpha, blend, smask: mask.as_ref() };
                     self.t.canvas.fill_mask(cov, &self.t.gs.clip, &p);
@@ -1596,6 +1608,7 @@ impl<'a> Interp<'a> {
     }
 
     fn render_mask(&mut self, ms: &MaskState) -> Option<Arc<SoftMask>> {
+        let _p = h1_core::prof!("mask.render");
         let spec = &ms.spec;
         let lum = |c: [f32; 3]| 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2];
         let transfer = |v: f32| -> f32 {
@@ -1626,7 +1639,20 @@ impl<'a> Interp<'a> {
         }
         let gs = GState::new(ms.ctm, Clip::rect(rect), &self.gray);
         let form = spec.form.clone();
-        let canvas = self.aside(canvas, gs, false, |me| me.do_form(&form, true));
+        // One thing painted in a group of its own, over what is there: the group is of no use.
+        let alone = self.lone(&form).is_some();
+        let canvas = self.aside(canvas, gs, false, |me| {
+            if !alone {
+                return me.do_form(&form, true);
+            }
+            me.t.gs.ctm = form.matrix.then(&me.t.gs.ctm);
+            if me.t.gs.ctm.is_finite() {
+                me.clip_user_rect(&form.bbox);
+                if !me.reach().is_empty() {
+                    me.run_form(&form);
+                }
+            }
+        });
         let px = &canvas.layers[0].px;
         // The transfer function is sampled once.
         let table: Option<Vec<f32>> = spec.transfer.as_ref().map(|_| (0..=255).map(|i| transfer(i as f32 / 255.0)).collect());
@@ -1658,6 +1684,7 @@ impl<'a> Interp<'a> {
     }
 
     fn tiling_shader(&mut self, t: &Tiling, rgb: [f32; 3], region: IRect) -> Option<Arc<dyn Shader>> {
+        let _p = h1_core::prof!("tiling");
         let form = &t.form;
         if self.depth >= MAX_DEPTH || self.active.contains(&form.key) || (form.content.is_empty() && form.heavy.is_none()) {
             return None;
@@ -1758,6 +1785,11 @@ impl<'a> Interp<'a> {
     /// Draws the visible tiles straight into a layer over `region`.
     #[allow(clippy::too_many_arguments)]
     fn tiles_direct(&mut self, form: &Arc<Form>, pm: &Matrix, xs: f64, ys: f64, tiles: (i64, i64, i64, i64), color: Option<[f32; 3]>, region: IRect) -> Option<Arc<dyn Shader>> {
+        if color.is_none()
+            && let Some(cells) = self.image_cells(form, pm, [xs, ys], tiles, region)
+        {
+            return Some(cells);
+        }
         let (i0, i1, j0, j1) = tiles;
         let w = region.width() as usize;
         let h = region.height() as usize;

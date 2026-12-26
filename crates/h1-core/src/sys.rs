@@ -305,6 +305,11 @@ pub fn drop_aside<T: Send + 'static>(x: T) {
     let _ = std::thread::Builder::new().spawn(move || drop(x));
 }
 
+/// Whether this thread is doing its part of what [`Pool::run`] hands out.
+pub fn shared_out() -> bool {
+    IN_POOL.with(|c| c.get())
+}
+
 /// How many threads to give to work whose results are taken in order. There a thread on a core slower
 /// than the others holds all of them back while they wait for it, which costs more than the core gives:
 /// where the system tells its fast cores from its slow ones, no more threads than fast cores.

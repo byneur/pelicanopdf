@@ -4,12 +4,12 @@
 use std::sync::Arc;
 
 use h1_core::geom::{IRect, Matrix, Rect};
-use h1_core::object::{Dict, Object, Stream};
+use h1_core::object::{Dict, Name, Object, Stream};
 use h1_core::path::Path;
 use h1_core::raster::FillRule;
 use h1_image::{Image, Lazy};
 
-use super::Interp;
+use super::{Cat, Form, Interp, Pattern, Res};
 use crate::canvas::{Paint, Shader, Source};
 use crate::content::ContentLexer;
 use crate::tex::{LayerShader, Tex};
@@ -170,6 +170,36 @@ impl Shader for Through {
     }
 }
 
+/// Most images decoded, and most forms looked into for them, before the page is run; and how deep.
+const MOST_AHEAD: usize = 64;
+const DEEP_AHEAD: u32 = 6;
+
+/// The names that `content` gives right before the operator `op`, each once.
+fn names_before(content: &[u8], op: &[u8]) -> Vec<Name> {
+    let space = |b: &u8| matches!(b, 0 | 9 | 10 | 12 | 13 | 32);
+    let mut names: Vec<Name> = Vec::new();
+    let mut at = 1;
+    while let Some(k) = content.get(at..).and_then(|rest| rest.windows(op.len()).position(|w| w == op)) {
+        let here = at + k;
+        at = here + op.len();
+        if content.get(at).is_some_and(|b| !space(b)) {
+            continue;
+        }
+        let before = &content[here.saturating_sub(128)..here];
+        let Some(end) = before.iter().rposition(|b| !space(b)) else { continue };
+        let Some(slash) = before[..=end].iter().rposition(|&b| b == b'/') else { continue };
+        let name = &before[slash + 1..=end];
+        if name.is_empty() || name.iter().any(|b| space(b) || *b == b'#') || names.iter().any(|n| n.as_bytes() == name) {
+            continue;
+        }
+        names.push(Name::new(name));
+        if names.len() == MOST_AHEAD {
+            break;
+        }
+    }
+    names
+}
+
 /// Bytes of an inline image without filters, from its dictionary alone.
 fn inline_len(d: &Dict) -> Option<usize> {
     let get = |short: &[u8], long: &[u8]| d.get(short).or_else(|| d.get(long));
@@ -200,27 +230,88 @@ fn inline_len(d: &Dict) -> Option<usize> {
 }
 
 impl Interp<'_> {
+    /// The images that running `content` is likely to draw, with those of the forms, patterns and soft
+    /// masks it names. It need not be exact: one that is missed is decoded when its turn comes.
+    pub(super) fn images_in(&mut self, content: &[u8]) -> Vec<Arc<Image>> {
+        let mut seen = Vec::new();
+        let mut found = Vec::new();
+        self.look_for_images(content, 0, &mut seen, &mut found);
+        found
+    }
+
+    fn look_for_images(&mut self, content: &[u8], depth: u32, seen: &mut Vec<usize>, found: &mut Vec<Arc<Image>>) {
+        let mut forms: Vec<Arc<Form>> = Vec::new();
+        for (op, cat) in [(&b"Do"[..], Cat::XObject), (b"gs", Cat::ExtGState), (b"scn", Cat::Pattern)] {
+            let Some(names) = self.res.as_ref().and_then(|r| self.doc.key_dict(r, cat.key())) else { continue };
+            for name in names_before(content, op).iter().filter(|n| names.contains(n.as_bytes())) {
+                match self.lookup(cat, name) {
+                    Res::Image(s) if s.dict.get(b"OC").is_none() => {
+                        if let Some(i) = self.image(&s)
+                            && !found.iter().any(|f| Arc::ptr_eq(f, &i))
+                        {
+                            found.push(i);
+                        }
+                    }
+                    Res::Form(f) if f.oc.is_none() => forms.push(f),
+                    Res::ExtG(g) => forms.extend(g.smask.iter().flatten().map(|m| m.form.clone())),
+                    Res::Pattern(p) => {
+                        if let Pattern::Tiling(t) = &*p {
+                            forms.push(t.form.clone());
+                        }
+                    }
+                    _ => {}
+                }
+                if found.len() >= MOST_AHEAD {
+                    return;
+                }
+            }
+        }
+        for f in forms {
+            if depth >= DEEP_AHEAD || seen.len() >= MOST_AHEAD || seen.contains(&f.key) {
+                continue;
+            }
+            seen.push(f.key);
+            let res = f.resources.clone().or_else(|| self.res.clone());
+            let outer = std::mem::replace(&mut self.res, res);
+            self.look_for_images(&f.content, depth + 1, seen, found);
+            self.res = outer;
+        }
+    }
+
+    /// The image of a stream, remembered.
+    pub(super) fn image(&mut self, s: &Arc<Stream>) -> Option<Arc<Image>> {
+        if s.id.num == 0 {
+            return Image::load(self.doc, s, self.res.as_deref()).map(Arc::new);
+        }
+        if let Some(i) = self.cache.images.get(&s.id) {
+            return i.clone();
+        }
+        let i = Image::load(self.doc, s, self.res.as_deref()).map(Arc::new);
+        if self.cache.images.len() >= MAX_IMAGES {
+            self.cache.images.clear();
+        }
+        self.cache.images.insert(s.id, i.clone());
+        i
+    }
+
     pub(super) fn do_image(&mut self, s: &Arc<Stream>) {
         if self.hidden() {
             return;
         }
-        let known = if s.id.num != 0 { self.cache.images.get(&s.id).cloned() } else { None };
-        let img = match known {
-            Some(i) => i,
-            None => {
-                let i = Image::load(self.doc, s, self.res.as_deref()).map(Arc::new);
-                if s.id.num != 0 {
-                    if self.cache.images.len() >= MAX_IMAGES {
-                        self.cache.images.clear();
-                    }
-                    self.cache.images.insert(s.id, i.clone());
-                }
-                i
-            }
-        };
-        if let Some(img) = img {
+        if let Some(img) = self.image(s) {
             self.paint_image(&img);
         }
+    }
+
+    /// The pixels of `region` that an upright image placed by `ctm` gives.
+    pub(super) fn image_rows(&mut self, img: &Image, ctm: &Matrix, region: IRect) -> Option<Arc<dyn Shader>> {
+        let (iw, ih) = (img.width as f64, img.height as f64);
+        let m = Matrix::new(1.0 / iw, 0.0, 0.0, -1.0 / ih, 0.0, 1.0).then(ctm);
+        let across = m.b.abs() * iw < UPRIGHT && m.c.abs() * ih < UPRIGHT && m.a != 0.0 && m.d != 0.0;
+        if !across || !m.is_finite() || img.width == 0 || img.height == 0 || img.is_mask {
+            return None;
+        }
+        self.image_upright(img, &m, region, false)
     }
 
     pub(super) fn do_inline_image(&mut self, dict: Dict, lx: &mut ContentLexer<'_>) {
@@ -234,6 +325,7 @@ impl Interp<'_> {
     }
 
     fn paint_image(&mut self, img: &Image) {
+        let _p = h1_core::prof!("image.paint");
         self.clock();
         if img.width == 0 || img.height == 0 {
             return;

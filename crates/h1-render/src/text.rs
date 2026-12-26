@@ -7,6 +7,7 @@ use h1_core::object::{Dict, Name, ObjRef, Object};
 use h1_core::path::Path;
 use h1_core::raster::FillRule;
 use h1_core::stroke::{dashes_many, stroke_into, stroke_parts};
+use h1_image::Layer;
 use h1_font::{Font, Glyph, NO_GLYPH};
 
 use super::{Cat, Interp, Res, Together, args, lod, num};
@@ -150,10 +151,12 @@ pub(super) fn finite(v: f64) -> f64 {
     if v.is_finite() { v.clamp(-1e9, 1e9) } else { 0.0 }
 }
 
-/// Most fonts of one page read before it is run (see [`Interp::read_fonts`]).
+/// Most fonts of one page read before it is run (see [`Interp::read_ahead`]).
 const MAX_AHEAD: usize = 64;
+/// Most pixels of images decoded with them.
+const MAX_AHEAD_PIXELS: u64 = 1 << 25;
 
-/// The names that `content` gives right before a `Tf`, each once. It need not be exact: a name that is
+/// The names that `content` gives right before a `Tf` and its size, each once. It need not be exact: a name that is
 /// missed is looked up when its turn comes, and one too many is a font read for nothing.
 fn names_shown(content: &[u8]) -> Vec<Name> {
     let space = |b: &u8| matches!(b, 0 | 9 | 10 | 12 | 13 | 32);
@@ -182,29 +185,47 @@ fn names_shown(content: &[u8]) -> Vec<Name> {
 }
 
 impl<'a> Interp<'a> {
-    /// Reads the fonts that `content` shows text with, all at once, for [`Interp::font`] to find them
-    /// read. One after another, as the content asks for them, they are most of the time that a page of
-    /// text with several embedded fonts takes the first time.
-    pub(crate) fn read_fonts(&mut self, content: &[u8]) {
-        let doc = self.doc;
-        let Some(fonts) = self.res.as_ref().and_then(|r| doc.key_dict(r, Cat::Font.key())) else { return };
-        if fonts.len() < 2 || self.sink.is_some() {
+    /// Reads the fonts that `content` shows text with and decodes the images it draws, all at once, for
+    /// whoever asks for them later to find them ready. One after another, as the content asks for them,
+    /// they are most of the time that many pages take the first time.
+    pub(crate) fn read_ahead(&mut self, content: &[u8]) {
+        if self.sink.is_some() {
             return;
         }
+        let doc = self.doc;
         let mut ids: Vec<ObjRef> = Vec::new();
-        for id in names_shown(content).iter().filter_map(|n| fonts.get(n.as_bytes())?.as_ref()) {
-            if !self.cache.fonts.contains_key(&id) && !ids.contains(&id) {
-                ids.push(id);
+        if let Some(fonts) = self.res.as_ref().and_then(|r| doc.key_dict(r, Cat::Font.key())) {
+            for id in names_shown(content).iter().filter_map(|n| fonts.get(n.as_bytes())?.as_ref()) {
+                if !self.cache.fonts.contains_key(&id) && !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            if self.cache.fonts.len() + ids.len() > MAX_FONTS {
+                ids.clear();
             }
         }
-        if ids.len() < 2 || self.cache.fonts.len() + ids.len() > MAX_FONTS {
+        let images = self.images_in(content);
+        let mut left = MAX_AHEAD_PIXELS;
+        let mut layers: Vec<(&Layer, u64)> = images.iter().flat_map(|i| i.eager(doc)).collect();
+        layers.retain(|l| {
+            let fits = l.1 <= left;
+            left -= if fits { l.1 } else { 0 };
+            fits
+        });
+        if ids.len() + layers.len() < 2 {
             return;
         }
-        let _p = h1_core::prof!("fonts.ahead");
+        // The largest first, for none of them to be left for the end.
+        layers.sort_by_key(|l| std::cmp::Reverse(l.1));
+        let _p = h1_core::prof!("read.ahead");
         let read: Vec<OnceLock<Arc<Font>>> = ids.iter().map(|_| OnceLock::new()).collect();
-        h1_core::sys::pool().run(ids.len(), |i| {
-            if let Some(d) = doc.resolve(&Object::Ref(ids[i])).as_dict() {
-                let _ = read[i].set(Arc::new(Font::load(doc, d)));
+        let deadline = self.deadline;
+        h1_core::sys::pool().run(ids.len() + layers.len(), |i| match i.checked_sub(ids.len()) {
+            Some(i) => layers[i].0.ahead(doc, deadline),
+            None => {
+                if let Some(d) = doc.resolve(&Object::Ref(ids[i])).as_dict() {
+                    let _ = read[i].set(Arc::new(Font::load(doc, d)));
+                }
             }
         });
         for (id, f) in ids.into_iter().zip(read) {

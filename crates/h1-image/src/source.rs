@@ -22,6 +22,8 @@ const MAX_BYTES: usize = 1 << 30;
 /// that came out of an image codec.
 const KEEP_PLAIN: usize = STREAMED;
 const KEEP_CODED: usize = 256 << 20;
+/// Pixels from which an image is decoded by several threads while others decode others.
+const SHARED: u64 = 1 << 20;
 /// Longest row accepted, in components: each thread holds a few unpacked.
 const MAX_ROW: u64 = 1 << 24;
 const MAX_PIXELS: u64 = 1 << 28;
@@ -495,6 +497,7 @@ impl Layer {
     }
 
     pub fn decode<'d>(&self, doc: &'d Document, level: u8, deadline: Option<Instant>) -> Option<Samples<'d>> {
+        let _p = h1_core::prof!("image.decode");
         match self.codec {
             Codec::Raw => self.decode_raw(doc, deadline),
             Codec::Dct => self.decode_dct(doc, level, deadline),
@@ -570,8 +573,11 @@ impl Layer {
         let data = self.run_stages(doc, self.stages.len(), MAX_BYTES, deadline)?;
         let info = h1_jpeg::info(&data).ok();
         let transform = self.codec_params.as_ref().and_then(|d| doc.key_int(d, b"ColorTransform")).map(|v| v != 0);
+        // Where others are at other images, only a large one is worth more threads.
+        let small = self.width as u64 * (self.height as u64) < SHARED;
+        let threads = if small && h1_core::sys::shared_out() { 1 } else { h1_core::sys::abreast() };
         let limits = h1_jpeg::Limits { max_pixels: believable(data.len()), max_alloc_bytes: MAX_BYTES };
-        let out = h1_jpeg::decode_with(h1_core::sys::abreast(), &data, transform, 1 << level, &limits).ok()?;
+        let out = h1_jpeg::decode_with(threads, &data, transform, 1 << level, &limits).ok()?;
         let nc = out.components as usize;
         let mut bytes = out.data;
         let cs = self.space_for(nc, ColorSpace::device(if nc == 2 { 1 } else { nc }), &mut bytes)?;
@@ -732,8 +738,23 @@ impl Layer {
         self.coded_samples(out.data, out.width, out.height, extent, conv, None, 0)
     }
 
-    /// Whether samples of this packing are kept in memory, for the tests.
-    #[cfg(test)]
+    /// Decodes it, for later calls to find it done.
+    pub fn ahead(&self, doc: &Document, deadline: Option<Instant>) {
+        self.samples(doc, 1.0, deadline);
+    }
+
+    /// Its pixels, if it can be decoded before anyone says at which size it is wanted, and is kept.
+    pub fn eager(&self, doc: &Document) -> Option<u64> {
+        let pixels = self.width as u64 * self.height as u64;
+        let most = match self.codec {
+            Codec::Raw => KEEP_PLAIN as u64 / 8,
+            Codec::Jpx => 1 << 20,
+            _ => 1 << 24,
+        };
+        (pixels <= most && !self.is_cached() && self.level_for(doc, 1.0) == 0).then_some(pixels)
+    }
+
+    /// Whether its samples are kept in memory.
     pub fn is_cached(&self) -> bool {
         matches!(*lock(&self.cache), Cache::Full(_))
     }
