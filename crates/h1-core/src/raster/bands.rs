@@ -2258,50 +2258,92 @@ fn knots(cx: &Ctx, ws: &mut Scratch, a: usize, b: usize, from: usize, ya: f64, y
 
 /// Cadenas de un lote que se resuelven por sus cruces exactos.
 const FEW: usize = 6;
-/// Trozos, como mucho, en que esos cruces parten la banda.
-const CUTS: usize = 12;
+/// Vértices que pueden tener entre todas dentro de la banda.
+const TURNS: usize = 12;
+/// Parejas que se pueden cruzar en una franja.
+const PAIRS: usize = FEW * (FEW - 1) / 2;
 
-/// Pinta un lote de pocas cadenas que cruzan la banda `ya..yb` de lado a lado en línea recta: entre un
-/// cruce y el siguiente su orden no cambia, así que el área es exacta. Si no son así, no hace nada y
-/// devuelve `false`. Las claves del lote son `ws.keys[lot]`.
+/// Pinta un lote de pocas cadenas que van de arriba abajo de la banda `ya..yb`. Se corta en los vértices
+/// que tengan dentro, para que sean todas rectas, y en cada cruce: de un corte al siguiente su orden no
+/// cambia, así que el área es exacta. Si no son así, no hace nada y devuelve `false`. Las claves del
+/// lote son `ws.keys[lot]`.
 #[allow(clippy::too_many_arguments)]
 fn straight(cx: &Ctx, ws: &mut Scratch, a: usize, b: usize, lot: std::ops::Range<usize>, ya: f64, yb: f64, wind: i32) -> bool {
     let n = lot.len();
     if n > FEW {
         return false;
     }
-    let wf = cx.clip.width() as f64;
-    let Scratch { keys, part, verts, xt, xb, acc, touched, .. } = ws;
+    let (cx0, wf) = (cx.clip.x0 as f64, cx.clip.width() as f64);
+    let Scratch { keys, part, verts, acc, touched, .. } = ws;
     let strips = &part[a..b];
-    // De cada cadena, su x arriba, lo que avanza hasta abajo y su sentido.
-    let mut line = [(0.0f64, 0.0f64, 0i32); FEW];
-    for (l, &k) in line.iter_mut().zip(&keys[lot]) {
-        let i = (k as u32 >> 1) as usize;
-        let (s, t, u) = (&strips[i], xt[i], xb[i]);
-        let whole = s.top <= ya + 1e-9 && s.bot >= yb - 1e-9 && verts[s.v0 as usize + 1][1] >= yb - 1e-9;
-        // En los topes la x está recortada y ya no dice por dónde va la recta.
-        if !whole || t.min(u) <= -1.0 || t.max(u) >= wf + 1.0 {
+    // De cada cadena, el primer vértice del tramo por el que va y su sentido.
+    let mut at = [(0usize, 0i32); FEW];
+    let mut turns = [yb; TURNS + 1];
+    let mut m = 0;
+    for (l, &k) in at.iter_mut().zip(&keys[lot]) {
+        let s = &strips[(k as u32 >> 1) as usize];
+        if s.top > ya + 1e-9 || s.bot < yb - 1e-9 {
             return false;
         }
-        *l = (t, u - t, 1 - 2 * (k & 1) as i32);
+        *l = (s.v0 as usize, 1 - 2 * (k & 1) as i32);
+        for v in &verts[s.v0 as usize + 1..s.v1 as usize - 1] {
+            if v[1] >= yb {
+                break;
+            }
+            if v[1] <= ya {
+                continue;
+            }
+            if m == TURNS {
+                return false;
+            }
+            put(&mut turns, m, v[1]);
+            m += 1;
+        }
     }
-    let line = &mut line[..n];
-    let mut cuts = [1.0f64; CUTS + 1];
+    turns[m] = yb;
+    let mut top = ya;
+    for &bot in &turns[..=m] {
+        if bot - top <= 1e-9 {
+            continue;
+        }
+        // De cada cadena, su x arriba, lo que avanza hasta abajo y su sentido.
+        let mut line = [(0.0f64, 0.0f64, 0i32); FEW];
+        for (l, (v, d)) in line.iter_mut().zip(&mut at[..n]) {
+            while verts[*v + 1][1] < bot - 1e-9 {
+                *v += 1;
+            }
+            let x = x_at(verts[*v], verts[*v + 1], top) - cx0;
+            *l = (x, x_at(verts[*v], verts[*v + 1], bot) - cx0 - x, *d);
+        }
+        slab(cx, &mut line[..n], acc, touched, wf, bot - top, wind);
+        top = bot;
+    }
+    true
+}
+
+/// Mete `v` en su sitio entre los `n` primeros de `list`, que van de menor a mayor.
+#[inline(always)]
+fn put(list: &mut [f64], n: usize, v: f64) {
+    let mut k = n;
+    while k > 0 && list[k - 1] > v {
+        list[k] = list[k - 1];
+        k -= 1;
+    }
+    list[k] = v;
+}
+
+/// Una franja de alto `h` de [`straight`], con todas sus cadenas rectas.
+#[inline(always)]
+fn slab(cx: &Ctx, line: &mut [(f64, f64, i32)], acc: &mut [f64], touched: &mut [u64], wf: f64, h: f64, wind: i32) {
+    let n = line.len();
+    let mut cuts = [1.0f64; PAIRS + 1];
     let mut m = 0;
     for i in 1..n {
         for j in 0..i {
-            let (dt, turn) = (line[i].0 - line[j].0, line[j].1 - line[i].1);
             // Se cruzan donde `dt = turn · t`.
+            let (dt, turn) = (line[i].0 - line[j].0, line[j].1 - line[i].1);
             if dt * (dt - turn) < 0.0 {
-                if m + 1 == CUTS {
-                    return false;
-                }
-                let (t, mut k) = (dt / turn, m);
-                while k > 0 && cuts[k - 1] > t {
-                    cuts[k] = cuts[k - 1];
-                    k -= 1;
-                }
-                cuts[k] = t;
+                put(&mut cuts, m, dt / turn);
                 m += 1;
             }
         }
@@ -2323,7 +2365,7 @@ fn straight(cx: &Ctx, ws: &mut Scratch, a: usize, b: usize, lot: std::ops::Range
             }
             line[j] = l;
         }
-        let d = (t1 - t0) * (yb - ya);
+        let d = (t1 - t0) * h;
         let mut w = wind;
         for &(x, dx, turn) in line.iter() {
             let (i0, i1) = (cx.inside(w), cx.inside(w + turn));
@@ -2336,7 +2378,6 @@ fn straight(cx: &Ctx, ws: &mut Scratch, a: usize, b: usize, lot: std::ops::Range
         }
         t0 = t1;
     }
-    true
 }
 
 /// Sorts the keys of a few chains.
