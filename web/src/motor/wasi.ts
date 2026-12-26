@@ -28,6 +28,8 @@ export function wasi(memoria: () => WebAssembly.Memory) {
     proc_exit(codigo: number) {
       throw new Error(`El motor ha salido con ${codigo}`)
     },
+    // Un solo hilo: no hay a quién ceder el turno.
+    sched_yield: () => 0,
     poll_oneoff: nada,
     fd_close: nada,
     fd_fdstat_get: nada,

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useState } from "react"
 import { ChevronLeft, ChevronRight, X, ZoomIn, ZoomOut } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
@@ -17,7 +17,8 @@ export function Visor({ lector, visible }: { lector: ReturnType<typeof useLector
   const [zoom, setZoom] = useState(0)
   const [hueco, setHueco] = useState<HTMLDivElement | null>(null)
   const [caja, setCaja] = useState<{ w: number; h: number }>()
-  const lienzo = useRef<HTMLCanvasElement>(null)
+  // Con el siguiente PDF el lienzo puede ser otro, y llegar después que el dibujo.
+  const [lienzo, setLienzo] = useState<HTMLCanvasElement | null>(null)
   const paginas = estado.fase === "abierto" ? estado.paginas : 0
 
   useEffect(() => {
@@ -47,12 +48,11 @@ export function Visor({ lector, visible }: { lector: ReturnType<typeof useLector
   }, [paginas, pagina, lado, dibujar])
 
   useEffect(() => {
-    const c = lienzo.current
-    if (!c || !dibujo) return
-    c.width = dibujo.imagen.width
-    c.height = dibujo.imagen.height
-    c.getContext("2d")!.putImageData(dibujo.imagen, 0, 0)
-  }, [dibujo, visible])
+    if (!lienzo || !dibujo) return
+    lienzo.width = dibujo.imagen.width
+    lienzo.height = dibujo.imagen.height
+    lienzo.getContext("2d")!.putImageData(dibujo.imagen, 0, 0)
+  }, [dibujo, lienzo])
 
   const ir = (n: number) => setPagina(Math.min(paginas - 1, Math.max(0, n)))
   const nombre = estado.fase === "reposo" ? "" : estado.nombre
@@ -107,7 +107,7 @@ export function Visor({ lector, visible }: { lector: ReturnType<typeof useLector
             <p className="m-auto max-w-md text-center text-xl text-balance">{estado.texto}</p>
           ) : (
             <canvas
-              ref={lienzo}
+              ref={setLienzo}
               className="m-auto max-w-none bg-white transition-opacity"
               style={{ height: alto, width: alto * forma, opacity: !dibujo ? 0 : dibujando && dibujo.pagina !== pagina ? 0.35 : 1 }}
             />
