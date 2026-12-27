@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::geom::{IRect, Matrix, Rect};
 use crate::path::Path;
 use crate::raster::{FARTHEST, FillRule, Raster, Shape, Stamp};
-use crate::stroke::{StrokeStyle, reach, stroke_into};
+use crate::stroke::{Side, StrokeStyle, reach, stroke_into, swell_into};
 
 /// Pixels added around the box of the outlines for [`Later::bounds`]: the points of a curve are
 /// worked out from those of its box, and may come out a hair beyond them.
@@ -21,6 +21,9 @@ pub struct Later {
     /// The pen the parts are stroked with, if they are not filled, and what takes to the device
     /// what it strokes: the matrix of each part takes it to where the pen is.
     pen: Option<(StrokeStyle, Matrix)>,
+    /// De cada parte, si además de trazarse se rellena, el lado por el que queda lo de fuera según
+    /// se recorre donde está el plumín.
+    sides: Vec<Side>,
     /// A box that holds the points of them all, on the device: x0, y0, x1, y1.
     hull: [f64; 4],
     /// About how many bytes the shape will be.
@@ -30,7 +33,7 @@ pub struct Later {
 impl Later {
     /// A shape of the pixels of `lim`, with nothing in it yet.
     pub fn new(lim: IRect, rule: FillRule) -> Later {
-        Later { lim, rule, parts: Vec::new(), pen: None, hull: [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], bytes: size_of::<Shape>() }
+        Later { lim, rule, parts: Vec::new(), pen: None, sides: Vec::new(), hull: [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], bytes: size_of::<Shape>() }
     }
 
     /// El trazo de `path` con un plumín que no hace rayas: son las que obligan a contar, y a veces
@@ -65,6 +68,17 @@ impl Later {
         of.pen = Some((style, m));
         of.bytes = of.bytes.saturating_mul(2);
         of
+    }
+
+    /// Como [`Later::strokes`], pero de las letras rellenas además de trazadas: lo que cubren entre
+    /// las dos cosas. `sides` es lo que dice [`crate::stroke::outside`] de cada una, sin su matriz.
+    pub fn swells(of: Later, sides: Vec<Side>, style: StrokeStyle, m: Matrix) -> Later {
+        debug_assert!(of.rule == FillRule::NonZero && sides.len() == of.parts.len());
+        let mut later = Later::strokes(of, style, m);
+        // Las que su matriz da la vuelta se recorren al revés.
+        let turned = |(s, (_, m)): (Side, &(Arc<Path>, Matrix))| if m.det() < 0.0 { s.other() } else { s };
+        later.sides = sides.into_iter().zip(&later.parts).map(turned).collect();
+        later
     }
 
     /// Todas las partes en un solo contorno, donde las lleva su matriz.
@@ -118,7 +132,7 @@ impl Later {
                 }
             }
         };
-        [Arc::as_ptr(path) as usize as u64, m.a.to_bits(), m.b.to_bits(), m.c.to_bits(), m.d.to_bits(), pen as u64]
+        [Arc::as_ptr(path) as usize as u64, m.a.to_bits(), m.b.to_bits(), m.c.to_bits(), m.d.to_bits(), (pen as u64) << 1 | !self.sides.is_empty() as u64]
     }
 
     /// Si sus partes pueden hacerse como sellos sin gastar en lo que no se ve: `room` es lo que
@@ -146,7 +160,10 @@ impl Later {
             Some((pen, to)) => {
                 let mut one = Path::new();
                 one.append(path, &still(m));
-                stroke_into(&one, pen, &still(to), r);
+                match self.sides.get(i) {
+                    Some(&side) => swell_into(&one, pen, &still(to), side, r),
+                    None => _ = stroke_into(&one, pen, &still(to), r),
+                }
             }
         }
         r.finish_stamp()
@@ -184,9 +201,14 @@ impl Later {
     /// Has `r` hold the outlines: what filling each of them into it, one after another, leaves.
     pub fn feed(&self, r: &mut Raster) {
         r.begin(self.lim);
-        for (path, m) in &self.parts {
+        for (i, (path, m)) in self.parts.iter().enumerate() {
             match &self.pen {
                 None => path.fill_into(m, r),
+                Some((pen, to)) if !self.sides.is_empty() => {
+                    let mut one = Path::new();
+                    one.append(path, m);
+                    swell_into(&one, pen, to, self.sides[i], r);
+                }
                 Some((pen, to)) => {
                     let tint = if *m == Matrix::IDENTITY {
                         stroke_into(path, pen, to, r)

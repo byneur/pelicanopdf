@@ -121,6 +121,19 @@ impl Poly {
     }
 }
 
+/// Un lado de una línea, según se recorre.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Side {
+    Left,
+    Right,
+}
+
+impl Side {
+    pub fn other(self) -> Side {
+        if self == Side::Left { Side::Right } else { Side::Left }
+    }
+}
+
 struct Ctx<'a> {
     r: &'a mut Raster,
     m: Matrix,
@@ -136,6 +149,8 @@ struct Ctx<'a> {
     view: Option<[Point; 4]>,
     /// One piece of the line covers the whole visible area: nothing else matters.
     covered: bool,
+    /// De los contornos cerrados, el único borde que se quiere, si no son los dos.
+    only: Option<Side>,
     /// Points without repetitions, their smooth flags, and the direction and length of the
     /// segment after each.
     pts: Vec<Point>,
@@ -233,6 +248,19 @@ impl Ctx<'_> {
             inner.extend([sub(v, o0), v, sub(v, o1)]);
         }
         let kind = if smooth { Join::Round } else { self.join };
+        let long = 1.0 + dot > 1e-9 && self.miter_limit * self.miter_limit * (1.0 + dot) >= 2.0;
+        if self.only == Some(if cross > 0.0 { Side::Left } else { Side::Right }) {
+            // La junta queda por dentro del contorno, y de la punta de un pico sí puede asomar algo
+            // por el otro lado.
+            if kind == Join::Miter && long && self.hw * self.scale * ((2.0 * k).sqrt() - 1.0) > FLAT_JOIN {
+                let mut tip = [v, add(v, o0), add(v, tip), add(v, o1)];
+                if cross < 0.0 {
+                    tip.reverse();
+                }
+                self.emit(tip.iter());
+            }
+            return;
+        }
         match kind {
             Join::Round => {
                 if dot > 0.0 && self.hw * self.scale * ((2.0 * k).sqrt() - 1.0) <= FLAT_JOIN {
@@ -244,7 +272,7 @@ impl Ctx<'_> {
                 arc(outer, self.step, v, o0, -sigma * cross.abs().atan2(dot), 1);
                 outer.push(add(v, o1));
             }
-            Join::Miter if 1.0 + dot > 1e-9 && self.miter_limit * self.miter_limit * (1.0 + dot) >= 2.0 => {
+            Join::Miter if long => {
                 outer.push(add(v, tip));
             }
             Join::Miter | Join::Bevel => outer.extend([add(v, o0), add(v, o1)]),
@@ -371,8 +399,12 @@ impl Ctx<'_> {
         }
         let (mut l, mut r) = (std::mem::take(&mut self.left), std::mem::take(&mut self.right));
         if closed {
-            self.emit(l.iter().rev());
-            self.emit(r.iter());
+            if self.only != Some(Side::Right) {
+                self.emit(l.iter().rev());
+            }
+            if self.only != Some(Side::Left) {
+                self.emit(r.iter());
+            }
         } else {
             Self::cap(&mut l, caps[1], self.step, self.pts[n - 1], mul(left(self.dirs[segs - 1].0), hw));
             self.emit(r.iter().chain(l.iter().rev()));
@@ -859,6 +891,141 @@ pub fn stroke_into(path: &Path, style: &StrokeStyle, m: &Matrix, r: &mut Raster)
     stroke_lines(&lines, style, m, clip, Want::Each(r), MOST_DASHES).tint
 }
 
+/// Lo que cubren entre un contorno relleno y su trazo, con un solo borde: el de fuera. `path` ha de
+/// ser de los que [`outside`] conoce, y `side` lo que diga de él: entonces la mitad del trazo que cae
+/// dentro no añade nada.
+///
+/// Cada tramo pone fuera medio trazo, y cada esquina que asoma, su junta: el borde da alrededor de
+/// un punto las vueltas que da `path` y una más por cada uno de los que lo cubren. Nunca se restan.
+pub fn swell_into(path: &Path, style: &StrokeStyle, m: &Matrix, side: Side, r: &mut Raster) {
+    debug_assert!(style.dash.is_empty());
+    let clip = r.clip();
+    let Some((_, hw_dev)) = pen(style, m) else { return };
+    // Aquí un contorno repetido cuenta: puede ser el que vacía a otro.
+    let mut lines = Vec::new();
+    flatten(path, m, hw_dev, &guard_of(style, hw_dev, clip), true, &mut lines);
+    stroke_lines(&lines, style, m, clip, Want::Outside(r, side), MOST_DASHES);
+}
+
+/// Vértices de un contorno a partir de los que no se mira de qué lado queda lo de dentro.
+const MOST_SIDED: usize = 4096;
+
+/// El lado, según se recorre, del que queda siempre lo de fuera de `path` relleno: `None` si no es
+/// siempre el mismo, si alguna de sus líneas no se cierra o si no tiene nada dentro. Se cuentan las
+/// vueltas en cada franja entre dos vértices, arriba, en medio y abajo, sin hacer caso de lo que
+/// mida menos de una dosmilésima de la figura.
+pub fn outside(path: &Path) -> Option<Side> {
+    /// Un borde que baja: y de arriba y de abajo, x arriba, lo que avanza por unidad, y su sentido.
+    struct Edge(f64, f64, f64, f64, i32);
+    let mut edges: Vec<Edge> = Vec::with_capacity(path.pts.len() * 2);
+    let mut line = |a: Point, b: Point| {
+        if a.y != b.y {
+            let (t, u, d) = if a.y < b.y { (a, b, 1) } else { (b, a, -1) };
+            edges.push(Edge(t.y, u.y, t.x, (u.x - t.x) / (u.y - t.y), d));
+        }
+    };
+    let (mut start, mut cur, mut open, mut i) = (Point::default(), Point::default(), false, 0);
+    for v in &path.verbs {
+        let k = match v {
+            Verb::Move => {
+                if open {
+                    return None;
+                }
+                (start, cur) = (path.pts[i], path.pts[i]);
+                1
+            }
+            Verb::Line => {
+                line(cur, path.pts[i]);
+                open = true;
+                1
+            }
+            Verb::Quad | Verb::Cubic => {
+                let k = if *v == Verb::Quad { 2 } else { 3 };
+                let c = &path.pts[i..i + k];
+                let (p0, mut a) = (cur, cur);
+                for s in 1..=4 {
+                    let t = s as f64 / 4.0;
+                    let u = 1.0 - t;
+                    let b = match (s, k) {
+                        (4, _) => c[k - 1],
+                        (_, 2) => add(add(mul(p0, u * u), mul(c[0], 2.0 * u * t)), mul(c[1], t * t)),
+                        _ => add(add(mul(p0, u * u * u), mul(c[0], 3.0 * u * u * t)), add(mul(c[1], 3.0 * u * t * t), mul(c[2], t * t * t))),
+                    };
+                    line(a, b);
+                    a = b;
+                }
+                open = true;
+                k
+            }
+            Verb::Close => {
+                line(cur, start);
+                (cur, open) = (start, false);
+                0
+            }
+        };
+        i += k;
+        if k > 0 {
+            cur = path.pts[i - 1];
+        }
+    }
+    if open || edges.is_empty() || edges.len() > MOST_SIDED {
+        return None;
+    }
+    let b = path.bounds();
+    let size = (b.x1 - b.x0).max(b.y1 - b.y0);
+    if !size.is_finite() {
+        return None;
+    }
+    let least = size / 2000.0;
+    edges.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut ys: Vec<f64> = edges.iter().flat_map(|e| [e.0, e.1]).collect();
+    ys.sort_unstable_by(f64::total_cmp);
+    let (mut next, mut on): (usize, Vec<(f64, usize)>) = (0, Vec::new());
+    let (mut above, mut below) = (false, false);
+    let mut top = ys[0];
+    for &bot in &ys[1..] {
+        if bot - top < least {
+            continue;
+        }
+        for t in [0.02, 0.5, 0.98] {
+            let y = top + (bot - top) * t;
+            while next < edges.len() && edges[next].0 <= y {
+                on.push((0.0, next));
+                next += 1;
+            }
+            on.retain_mut(|(x, e)| {
+                let e = &edges[*e];
+                *x = e.2 + (y - e.0) * e.3;
+                e.1 > y
+            });
+            // Vienen casi en orden de la vez anterior.
+            for i in 1..on.len() {
+                let mut j = i;
+                while j > 0 && on[j - 1].0 > on[j].0 {
+                    on.swap(j - 1, j);
+                    j -= 1;
+                }
+            }
+            let mut wind = 0;
+            for (i, &(x, e)) in on.iter().enumerate() {
+                wind += edges[e].4;
+                if wind != 0 && on.get(i + 1).is_some_and(|n| n.0 - x > least) {
+                    if wind > 0 { above = true } else { below = true }
+                }
+            }
+        }
+        if above && below {
+            return None;
+        }
+        top = bot;
+    }
+    match (above, below) {
+        (true, false) => Some(Side::Left),
+        (false, true) => Some(Side::Right),
+        _ => None,
+    }
+}
+
 /// Whether stroking `path` within `clip` takes more dashes than are made at once: [`stroke_parts`]
 /// strokes it then.
 pub fn dashes_many(path: &Path, style: &StrokeStyle, m: &Matrix, clip: IRect) -> bool {
@@ -959,6 +1126,8 @@ enum Want<'a> {
     Toll,
     /// Its outline, with the gaps after `most` dashes filled in.
     Each(&'a mut Raster),
+    /// De los contornos cerrados, solo el borde de un lado (véase [`swell_into`]).
+    Outside(&'a mut Raster, Side),
 }
 
 /// What a stroke came to.
@@ -1063,7 +1232,7 @@ fn stroke_lines(polys: &[Poly], style: &StrokeStyle, m: &Matrix, clip: IRect, wa
         }
         _ => None,
     };
-    let r = match want {
+    let (r, only) = match want {
         Want::Toll => {
             for p in dashes.iter().flat_map(|d| polys.iter().map(move |p| d.toll(p, y1 - y0))) {
                 told.dashes += p.0;
@@ -1088,7 +1257,8 @@ fn stroke_lines(polys: &[Poly], style: &StrokeStyle, m: &Matrix, clip: IRect, wa
             told.made = made.max(given);
             return told;
         }
-        Want::Each(r) => r,
+        Want::Each(r) => (r, None),
+        Want::Outside(r, side) => (r, Some(side)),
     };
     let mut cx = Ctx {
         r,
@@ -1101,6 +1271,7 @@ fn stroke_lines(polys: &[Poly], style: &StrokeStyle, m: &Matrix, clip: IRect, wa
         step: step.clamp(1e-3, std::f64::consts::PI),
         view: view.filter(|_| wide),
         covered: false,
+        only,
         pts: Vec::new(),
         smooth: Vec::new(),
         dirs: Vec::new(),
@@ -1330,6 +1501,89 @@ mod tests {
             };
             compare(&p, &style, &m, &format!("case {case}"));
         }
+    }
+
+    /// Un contorno relleno y trazado cubre lo mismo con un solo borde que con los tres, vaya por
+    /// donde vaya: con huecos, con picos, encima de sí mismo y con plumines más anchos que él.
+    #[test]
+    fn lo_relleno_y_trazado_es_lo_de_fuera() {
+        let mut rng = Rng(0x0f0e_1122_3344_5566);
+        let clip = IRect { x0: 0, y0: 0, x1: 120, y1: 120 };
+        let cov = |f: &mut dyn FnMut(&mut Raster)| {
+            let mut r = Raster::new();
+            r.begin(clip);
+            f(&mut r);
+            r.finish(FillRule::NonZero)
+        };
+        let (mut known, mut worst, mut before, mut off) = (0, 0.0f32, 0.0f32, 0);
+        for case in 0..3000 {
+            // Figuras de estrella alrededor de un punto: se sabe hacia dónde van.
+            let mut path = [Path::new(), Path::new()];
+            for piece in 0..1 + rng.below(3) {
+                let (cx, cy) = (rng.real(40.0, 80.0), rng.real(40.0, 80.0));
+                let (n, big) = (3 + rng.below(9) as usize, rng.real(3.0, 30.0));
+                let ring: Vec<Point> = (0..n)
+                    .map(|i| {
+                        let (a, l) = ((i as f64 + rng.real(0.0, 0.8)) / n as f64 * std::f64::consts::TAU, big * rng.real(0.3, 1.0));
+                        Point::new(cx + l * a.cos(), cy + l * a.sin())
+                    })
+                    .collect();
+                // Y dentro, a veces, un hueco.
+                let hole = rng.below(2) == 0 && piece == 0;
+                for (k, p) in path.iter_mut().enumerate() {
+                    let mut draw = |pts: Vec<Point>, back: bool| {
+                        let mut pts = pts;
+                        if back {
+                            pts.reverse();
+                        }
+                        p.move_to(pts[0].x, pts[0].y);
+                        for q in &pts[1..] {
+                            p.line_to(q.x, q.y);
+                        }
+                        p.close();
+                    };
+                    draw(ring.clone(), k == 1);
+                    if hole {
+                        draw(ring.iter().map(|q| Point::new(cx + (q.x - cx) * 0.5, cy + (q.y - cy) * 0.5)).collect(), k == 0);
+                    }
+                }
+            }
+            let sides = [outside(&path[0]), outside(&path[1])];
+            assert_eq!(sides[1], sides[0].map(Side::other), "{case}");
+            let Some(side) = sides[0] else { continue };
+            assert_eq!(side, Side::Right, "{case}");
+            known += 1;
+            let style = StrokeStyle { width: rng.real(0.3, 9.0), join: rng.one_of(&[Join::Miter, Join::Miter, Join::Round, Join::Bevel]), ..StrokeStyle::default() };
+            let m = rng.one_of(&[Matrix::IDENTITY, Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, 120.0), Matrix::new(0.9, 0.1, -0.2, 1.1, 10.0, -5.0)]);
+            let want = cov(&mut |r| {
+                path[0].fill_into(&m, r);
+                stroke_into(&path[0], &style, &m, r);
+            });
+            for (p, side) in path.iter().zip([side, side.other()]) {
+                let got = cov(&mut |r| swell_into(p, &style, &m, side, r));
+                for y in clip.y0..clip.y1 {
+                    for x in clip.x0..clip.x1 {
+                        let d = (want.at(x, y) - got.at(x, y)).abs();
+                        if d <= 0.02 {
+                            continue;
+                        }
+                        // Donde muchos bordes se cruzan en un píxel, ninguna de las dos cuentas es
+                        // exacta: se mira ese píxel 32 veces más grande.
+                        let big = m.then(&Matrix::new(32.0, 0.0, 0.0, 32.0, -32.0 * x as f64, -32.0 * y as f64));
+                        let mut r = Raster::new();
+                        r.begin(IRect { x0: 0, y0: 0, x1: 32, y1: 32 });
+                        path[0].fill_into(&big, &mut r);
+                        stroke_into(&path[0], &style, &big, &mut r);
+                        let real = r.finish(FillRule::NonZero).area() as f32 / 1024.0;
+                        off += 1;
+                        (worst, before) = (worst.max((got.at(x, y) - real).abs()), before.max((want.at(x, y) - real).abs()));
+                    }
+                }
+            }
+        }
+        println!("{known} conocidas, {off} píxeles distintos: peor {worst}, y con los tres bordes {before}");
+        assert!(known > 1500, "{known}");
+        assert!(off < 60 && worst < 0.1 && worst <= before, "{worst} {before} {off}");
     }
 
     #[test]

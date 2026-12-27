@@ -275,3 +275,28 @@ fn plain_group_resets_state_for_fill_and_stroke_and_restores_afterwards() {
     assert!(near(at(25, 50), [153, 153, 204]), "stroke over fill with inner Multiply in 0.5 plain group: {:?}", at(25, 50));
     assert!(near(at(15, 50), [153, 153, 204]), "stroke outside fill with inner Multiply in 0.5 plain group: {:?}", at(15, 50));
 }
+
+/// Unas letras rellenas y trazadas con la misma tinta se pintan de una vez, y con dos tintas que
+/// no se distinguen, una sobre otra: se ve lo mismo, derechas o del revés. Y las que solo se
+/// rellenan o solo se trazan también están.
+#[test]
+fn las_letras_con_relleno_y_trazo_se_ven_de_una_vez_o_de_dos() {
+    let font = "/Font<</F 5 0 R>>";
+    let object = "5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj";
+    for tm in ["1 0 0 1 8 40", "-1 0 0 1 92 40", "1 0 0 -1 8 60", "0.8 0.3 -0.2 0.9 12 25"] {
+        for mode in 0..3 {
+            for pen in [0.4, 2.0, 7.0] {
+                let page = |ink: &str| render_100(&format!("0 g {ink} G {pen} w BT /F 36 Tf {mode} Tr {tm} Tm (Rg8) Tj ET"), font, object);
+                let (one, two) = (page("0"), page("0.001"));
+                let mut dark = 0;
+                for (x, y) in (0..100).flat_map(|x| (0..100).map(move |y| (x, y))) {
+                    let (a, b) = (one(x, y)[0], two(x, y)[0]);
+                    // Medio píxel dos veces no son tres cuartos de píxel.
+                    assert!(a.abs_diff(b) <= if mode == 2 { 66 } else { 1 }, "{tm} {mode} {pen}: {a} y {b} en {x}, {y}");
+                    dark += (a < 128) as usize;
+                }
+                assert!(dark > if mode == 1 { 0 } else { 400 }, "{tm} {mode} {pen}: {dark}");
+            }
+        }
+    }
+}

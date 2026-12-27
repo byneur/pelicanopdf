@@ -12,7 +12,7 @@ use h1_core::geom::{IRect, Matrix, Rect};
 use h1_core::object::{Dict, Name, ObjRef, Object, Stream};
 use h1_core::path::{Path, Verb};
 use h1_core::raster::{FillRule, Raster};
-use h1_core::stroke::{Cap, FINEST_DASHES, Join, StrokeStyle, dash_rows, dashes_many, stroke_into, stroke_parts};
+use h1_core::stroke::{Cap, FINEST_DASHES, Join, Side, StrokeStyle, dash_rows, dashes_many, stroke_into, stroke_parts};
 
 use crate::canvas::{Blend, Canvas, Clip, Mask, Paint, Shader, SoftMask, Source};
 use crate::color::ColorSpace;
@@ -501,6 +501,9 @@ pub struct Interp<'a> {
     ops: u64,
     text: TextObject,
     glyphs: Vec<Glyph>,
+    /// De las letras que se rellenan y se trazan a la vez, por qué lado queda lo de fuera (véase
+    /// [`h1_core::stroke::outside`]).
+    sides: HashMap<usize, (Arc<Path>, Option<Side>)>,
     /// The ink of glyphs drawn smaller than a pixel.
     inks: lod::Inks,
     /// Room for the outlines drawn smaller than a pixel.
@@ -627,6 +630,7 @@ impl<'a> Interp<'a> {
             ops: 0,
             text: TextObject::default(),
             glyphs: Vec::new(),
+            sides: HashMap::new(),
             inks: lod::Inks::default(),
             outline: lod::Outline::default(),
             tiny: None,

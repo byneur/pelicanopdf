@@ -8,12 +8,12 @@ use h1_core::later::Later;
 use h1_core::object::{Dict, Name, ObjRef, Object};
 use h1_core::path::Path;
 use h1_core::raster::FillRule;
-use h1_core::stroke::{dashes_many, stroke_into, stroke_parts};
+use h1_core::stroke::{Side, dashes_many, outside, stroke_into, stroke_parts};
 use h1_font::{Font, Glyph, NO_GLYPH, PIECE};
 use h1_image::Layer;
 
 use super::{Cat, Interp, Res, Together, args, lod, num};
-use crate::canvas::{Clip, Mask};
+use crate::canvas::{Blend, Clip, Mask};
 
 #[path = "sink.rs"]
 mod sink;
@@ -119,6 +119,8 @@ impl Show {
     }
 }
 
+/// Letras de las que se recuerda por qué lado queda lo de fuera.
+const MOST_SIDES: usize = 4096;
 /// About how many bytes the shapes of the outlines that a text operator gathers may be before it
 /// paints them: a string can hold more letters than there is memory for, and what it has gathered
 /// is then painted as it goes. A page full of letters that one operator shows is well under it.
@@ -672,11 +674,35 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// Si el relleno y el trazo de estas letras son la misma tinta opaca, y de todas se sabe por
+    /// qué lado queda lo de fuera, ese lado: se pintan de una vez, con el borde de fuera nada más.
+    fn swells(&mut self, cx: &Show) -> Option<Vec<Side>> {
+        let gs = &self.t.gs;
+        let one = gs.fill.rgb == gs.stroke.rgb && gs.fill.pattern.is_none() && gs.fill_alpha >= 1.0 && gs.stroke_alpha >= 1.0;
+        if !one || gs.blend != Blend::Normal || gs.smask.is_some() {
+            return None;
+        }
+        if self.sides.len() > MOST_SIDES {
+            self.sides.clear();
+        }
+        let known = &mut self.sides;
+        let side = |(path, _): &(Arc<Path>, Matrix)| known.entry(Arc::as_ptr(path) as usize).or_insert_with(|| (path.clone(), outside(path))).1;
+        cx.pens.parts().iter().map(side).collect()
+    }
+
     fn paint_shown(&mut self, cx: Show) {
         let stroke = !cx.pens.is_empty();
         // Letters filled and stroked are one object too, like a path.
         let how = if cx.filling && stroke { self.together(&cx.ctm) } else { Together::Apart };
         let waits = how == Together::Apart && self.leaves_for_later(true);
+        if waits
+            && stroke
+            && cx.filling
+            && let Some(sides) = self.swells(&cx)
+        {
+            let line = Self::line_for(&self.t.gs.line, &cx.ctm, self.os * self.dev).into_owned();
+            return self.paint_later(Later::swells(cx.pens, sides, line, cx.ctm), true);
+        }
         // The outlines to stroke in one, for a stroke that is made now.
         let whole = if stroke && !waits { cx.pens.joined() } else { Path::new() };
         let mut fill = None;
