@@ -7,9 +7,21 @@ PelicanoPDF es una obra derivada de H1st0ry PDF 0.1.8, de felipe9962. Los
 ficheros que hemos cambiado lo dicen en su cabecera, y el historial de git
 dice qué. Se publica con la Licencia Apache, versión 2.0 (fichero LICENSE).
 
+De las versiones 0.1.10 y 0.1.11 de H1st0ry PDF, también de felipe9962, trae
+además partes del dibujo: los sombreados por función y el punto por el que se
+pregunta a cada una, el compilador de funciones que junta los pasos iguales,
+los grupos que solo colocan copias, los trazos finísimos dentro de una textura,
+más líneas de muestreo en las figuras apretadas y dos arreglos del barrido.
+
 PelicanoPDF is a derivative work of H1st0ry PDF 0.1.8, by felipe9962. The
 files we changed say so at the top. Licensed under the Apache License,
 Version 2.0 (see the LICENSE file).
+
+It also carries parts of the drawing of H1st0ry PDF 0.1.10 and 0.1.11, by
+felipe9962 too: function-based shadings and the point each is asked for, the
+function compiler that folds equal steps, groups that only place copies, very
+thin strokes inside a texture, more sample lines for crowded shapes and two
+fixes to the sweep.
 
 El aviso de H1st0ry PDF, tal cual / The notice of H1st0ry PDF, as it is:
 

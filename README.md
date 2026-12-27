@@ -9,7 +9,8 @@ Un lector de PDF en Rust, sin dependencias, que se traga lo que le eches. Compit
 **Deriva de [H1st0ry PDF](https://github.com/felipe9962/h1st0ry-pdf) 0.1.8, de felipe9962**: el analizador, el
 intérprete, las fuentes, los códecs y el rasterizador son suyos, y sin ese trabajo este pelícano no volaría.
 El commit `b1bfc67` es su código con nuestro nombre; lo nuestro es lo que viene después, y cada fichero que
-hemos cambiado lo dice en su cabecera ([NOTICE](NOTICE)).
+hemos cambiado lo dice en su cabecera ([NOTICE](NOTICE)). La 0.5.0 trae además, de su 0.1.10 y su 0.1.11, los
+sombreados por función y los grupos de copias.
 
 ## Qué cambia
 
