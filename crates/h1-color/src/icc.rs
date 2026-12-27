@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! ICC profiles of the simple kind: three primaries and a tone curve for each (monitors, working
 //! spaces), or one curve for a grey. The profiles that carry tables for the whole conversion are
 //! left to the alternative space of the PDF.

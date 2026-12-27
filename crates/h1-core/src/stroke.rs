@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! Stroking: turns a path, a line style and a matrix into filled outlines.
 //!
 //! The pen is a circle in user space, so the outline is built there and then

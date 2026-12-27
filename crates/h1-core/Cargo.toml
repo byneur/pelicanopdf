@@ -1,3 +1,4 @@
+# Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 [package]
 name = "h1-core"
 description = "H1st0ry PDF: motor de PDF propio (analizador, intérprete y rasterizador), sin dependencias"

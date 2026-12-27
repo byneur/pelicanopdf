@@ -63,6 +63,19 @@ This summary does not change the licence: its text is what counts.
 
 ----------------------------------------------------------------------
 
+De otros lectores de pdf-arena se han tomado ideas, no código / Ideas, not
+code, were taken from other readers of pdf-arena:
+
+  - GraimitoPDF, de frank-graimito (MIT o Apache-2.0): resolver una vez las
+    letras y los formularios que se repiten, pintar directas las que no
+    pisan a nadie y repartir la lectura de un JPEG.
+    https://github.com/frank-graimito/GraimitoPDF
+  - goPDF, de antooro (MIT): no pintar blanco sobre el papel y reutilizar
+    la memoria entre páginas.
+    https://github.com/antooro/goPDF
+
+----------------------------------------------------------------------
+
 Los datos de terceros que van dentro del binario (fuentes, CMaps, listas
 de glifos y el diccionario de Brotli) tienen cada uno su licencia: están
 en TERCEROS.md.

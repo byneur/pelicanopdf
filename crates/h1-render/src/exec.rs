@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! Content that arrives in pieces.
 //!
 //! A page whose content is hundreds of megabytes is inflated and read by every core at once (see

@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! From packed samples to rows that can be added up: values that map linearly to device RGB, or device
 //! RGB itself in 16 bits when the way there is not linear, or 16-bit premultiplied RGBA.
 

@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! What is painted over and over, and what is kept of it from one time to the next.
 
 use std::time::{Duration, Instant};

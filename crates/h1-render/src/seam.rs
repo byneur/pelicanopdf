@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! Shapes that share a border.
 //!
 //! Coverage says how much of a pixel a shape takes, not which part. Laid one after the other, two

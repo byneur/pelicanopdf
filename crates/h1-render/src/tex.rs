@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! Rendered content kept for sampling: pattern cells and cached forms
 //! (textures in their own space, sampled through an affine map with a box
 //! filter) and device-space layers used as paint sources.

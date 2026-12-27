@@ -20,6 +20,12 @@ hemos cambiado lo dice en su cabecera ([NOTICE](NOTICE)).
 - **Lo opaco se copia.** Si nada se ve a través de una foto, no hay nada que mezclar, ni que leer debajo.
 - **Los patrones y las máscaras de un solo dibujo se pintan en su sitio**, sin lienzo aparte. Muchos programas
   envuelven así cada foto, y las máscaras grandes se reparten entre los núcleos.
+- **Cada letra se resuelve una vez.** De cada una, a cada tamaño, se hace un sello; una palabra es la lista de sus
+  sellos con su sitio, y las formas, los trazos y las palabras se calculan entre todos los núcleos.
+- **Lo que no pisa a nadie va directo a la página**, sin capa ni conversión, y el papel blanco no se repinta.
+- **Lo que se repite de página en página** (una cenefa, un membrete, un fondo) se resuelve una vez, y la imagen de
+  una página se reutiliza para la siguiente.
+- **Sin costuras**: dos figuras, patrones o degradados que comparten borde no dejan ver lo que hay debajo.
 - **Las fotos giradas y tumbadas** se leen según se pintan, sin tablas de sumas ni copias intermedias.
 
 ## Usarlo

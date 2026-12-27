@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! Faces shared by all fonts: the built-in ones and fonts found on the system.
 //!
 //! There are two built-in sets of twelve faces. TeX Gyre (Heros, Termes, Cursor) comes first: its

@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! Pieces of a page at any scale: what a viewer shows when the whole page would be too many pixels.
 
 use std::time::Instant;

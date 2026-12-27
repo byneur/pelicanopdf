@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! The scanline sweep: from the chains of an outline to coverage, one pixel row at a time.
 //!
 //! First every live chain is cut to the row ([`Cut`]). Most rows of most shapes are then painted

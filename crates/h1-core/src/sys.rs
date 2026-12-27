@@ -160,9 +160,9 @@ mod map {
 impl FileData {
     pub fn open(path: &std::path::Path) -> std::io::Result<FileData> {
         let file = std::fs::File::open(path)?;
-        let len = file.metadata()?.len();
         #[cfg(unix)]
         {
+            let len = file.metadata()?.len();
             if len > 0 && len <= usize::MAX as u64 / 2 {
                 if let Some(ptr) = map::map(&file, len as usize) {
                     return Ok(FileData::Mapped { ptr, len: len as usize });

@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! The cells of a tiling pattern drawn one by one, laid side by side as the paint of what the
 //! pattern fills.
 //!

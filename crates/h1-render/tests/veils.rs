@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! The small and the thin where paint is not just laid on the page: inside transparency groups, with
 //! a blend mode, see-through, under a soft mask. A mark smaller than a pixel is there the part of the
 //! pixel that it covers, of what any other paint would be there.

@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! Shapes left for later: what to fill is written down, and the shape is worked out when it is
 //! needed, by whichever thread needs it. The thread that reads a page has nobody to share its work
 //! with, and turning outlines into a shape is most of what letters cost it.

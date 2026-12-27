@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! Content stream tokenizer.
 //!
 //! Operands are pushed on a stack until an operator keyword turns up.

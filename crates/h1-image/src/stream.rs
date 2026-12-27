@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! Flate images too large to be held: decompressed, unfiltered and added up in pieces, by several threads.
 //!
 //! Deflate has no entry points, but a decoder can start at any block without knowing the 32 KB before it,

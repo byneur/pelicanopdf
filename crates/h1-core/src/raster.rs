@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! Scanline rasteriser producing sparse coverage ([`Cov`]).
 //!
 //! Outlines are split into y-monotone chains. Every pixel row is cut into

@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! Lazy lookup of fonts installed on the system, by file name in the usual directories.
 
 use crate::cmap::Ordering;

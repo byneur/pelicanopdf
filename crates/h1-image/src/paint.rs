@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! From the rows of an image, and those of its mask, to premultiplied pixels.
 
 use crate::convert::{Blend, Format, Linear, Scratch, to16};

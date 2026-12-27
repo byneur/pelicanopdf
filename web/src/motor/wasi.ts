@@ -38,6 +38,7 @@ export function wasi(memoria: () => WebAssembly.Memory) {
     fd_prestat_dir_name: nada,
     fd_read: nada,
     fd_readdir: nada,
+    fd_seek: nada,
     path_filestat_get: nada,
     path_open: nada,
   }

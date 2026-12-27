@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! Isolated groups drawn more than once: the second time a group is asked for at
 //! about the same size it is rendered into a texture of its own, and every copy
 //! from then on is that texture seen through its matrix.

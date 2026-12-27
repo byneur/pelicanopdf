@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! Canonical Huffman tables (fast 10-bit LUT + 16-bit fallback) and a wide 64-bit
 //! JPEG entropy bit reader with SWAR unstuffed refill and marker/RST handling.
 

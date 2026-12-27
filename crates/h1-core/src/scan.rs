@@ -8,6 +8,7 @@ use crate::lexer::{is_delim, is_regular};
 /// Appends to `out` where each token of `d` begins, plus `base`: at every delimiter, and at every
 /// regular character that does not follow another one. `inside` says whether the character before
 /// `d` was a regular one.
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(unused_mut))]
 pub fn token_starts(d: &[u8], mut inside: bool, base: u32, out: &mut Vec<u32>) {
     let whole = d.len() & !63;
     // Room for one in every byte, and for what is written past the last one of a block.

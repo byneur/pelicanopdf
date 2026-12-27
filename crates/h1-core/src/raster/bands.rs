@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! The general route: a row whose chains may do anything is cut into horizontal bands, and in each
 //! of them the chains are sorted by x and swept. Extreme-density regions use a tiled subpixel
 //! winding buffer paired with an exact signed-area control variate.

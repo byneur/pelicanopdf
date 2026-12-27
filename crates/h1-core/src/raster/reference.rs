@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! The rasteriser and the flattening as they were before they were made fast: one thread, no
 //! shortcuts. The tests hold the current ones against them. Where a few chains cross, both cut
 //! the band at the crossings, which `los_cruces_de_pocas_cadenas_son_exactos` holds against brute force.

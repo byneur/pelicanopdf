@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! Colour spaces and their conversion to the device's RGB.
 
 use std::sync::atomic::{AtomicU32, Ordering};

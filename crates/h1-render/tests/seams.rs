@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! Shapes that share a border: each takes its own part of the pixels on it.
 
 use h1_core::doc::Document;

@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! Nested clipping paths: exactness against 8×8 sampling, single-clip smoothness, `q`/`Q`,
 //! even-odd rules, transparency groups, long chains and thread-count determinism.
 
