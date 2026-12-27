@@ -10,7 +10,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -144,7 +144,7 @@ impl Pen {
 
 enum Cmd {
     Fill { cov: Arc<Cov>, clip: Clip, pen: Pen },
-    Shape { shape: Shape, clip: Clip, pen: Pen },
+    Shape { shape: Held, clip: Clip, pen: Pen },
     /// A fill and the stroke over it, painted as one object (see [`Canvas::fill_both`]).
     Both { fill: Shape, stroke: Shape, clip: Clip, pens: Box<[Pen; 2]> },
     Area { clip: Clip, pen: Pen },
@@ -156,6 +156,66 @@ enum Cmd {
     Gone,
     Push { rect: IRect, isolated: bool, knockout: bool, track_alpha: bool },
     Pop { clip: Clip, alpha: f32, blend: Blend, smask: Option<Arc<SoftMask>> },
+}
+
+/// La figura de una orden: suya, o de un formulario que se repite.
+enum Held {
+    Own(Shape),
+    Kept(Arc<Kept>),
+}
+
+impl std::ops::Deref for Held {
+    type Target = Shape;
+    #[inline]
+    fn deref(&self) -> &Shape {
+        match self {
+            Held::Own(s) => s,
+            Held::Kept(k) => &k.shape,
+        }
+    }
+}
+
+impl Held {
+    /// [`Shape::with_rows`], de las filas de una banda: las de un formulario que se repite se
+    /// calculan la primera vez que alguien las pide.
+    fn with_rows<R>(&self, ws: &mut Scratch, y0: i32, y1: i32, with: impl FnOnce(&Cov) -> R) -> R {
+        if let Held::Kept(k) = self {
+            let b = k.shape.bounds();
+            let (y0, y1) = (y0.max(b.y0), y1.min(b.y1));
+            if y0 < y1
+                && let Some(slot) = k.covs.get((y0 / k.rows - k.first) as usize)
+            {
+                let (from, to, cov) = slot.get_or_init(|| (y0, y1, k.shape.with_rows(ws, y0, y1, Cov::clone)));
+                if (*from, *to) == (y0, y1) {
+                    return with(cov);
+                }
+            }
+        }
+        Shape::with_rows(self, ws, y0, y1, with)
+    }
+}
+
+/// Una figura de un formulario que se repite, con lo que cubre en cada banda desde que se sabe.
+struct Kept {
+    shape: Shape,
+    rows: i32,
+    /// La primera banda que toca.
+    first: i32,
+    covs: Box<[OnceLock<(i32, i32, Cov)>]>,
+}
+
+/// Lo que pinta un formulario, resuelto, para pintarlo otra vez igual en otra cinta de la misma
+/// medida: solo figuras de un color cada una.
+pub(crate) struct Solved {
+    list: Vec<(Arc<Kept>, Clip, [f32; 3], f32, Blend)>,
+    bytes: usize,
+}
+
+impl Solved {
+    /// Lo que puede llegar a ocupar.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
 }
 
 /// Unas letras que se pintan a la vez: qué sello es cada una y dónde cae.
@@ -1000,6 +1060,10 @@ impl Tape {
     }
 
     pub fn shape(&mut self, shape: Shape, clip: &Clip, p: &Paint<'_>) {
+        self.held_shape(Held::Own(shape), clip, p);
+    }
+
+    fn held_shape(&mut self, shape: Held, clip: &Clip, p: &Paint<'_>) {
         if self.skip(p) {
             return;
         }
@@ -1057,10 +1121,71 @@ impl Tape {
             Ok(mut w) => later.make(&mut w.raster),
             Err(_) => later.make(&mut Raster::new()),
         });
-        if let Some(mut shape) = made {
-            shape.lone = true;
+        if let Some(shape) = made {
             self.shape(shape, clip, p);
         }
+    }
+
+    /// Lo que se ha apuntado en esta cinta, hecha con [`Tape::side`], si todo son figuras de un
+    /// color que se pueden volver a pintar sin más; `None`, y la cinta sigue valiendo, si no, o si
+    /// ocuparían más de `most` octetos.
+    pub(crate) fn solve(&mut self, most: usize) -> Option<Solved> {
+        let room = IRect { x0: -self.w, y0: -self.h, x1: 2 * self.w, y1: 2 * self.h };
+        let marks = self.specks.bytes() > 0 || self.ahead_of_all.is_some() || !self.stores.is_empty() || self.dabs.iter().any(|d| !d.is_empty());
+        if marks || self.nested || self.cmds.is_empty() {
+            return None;
+        }
+        let plain = |clip: &Clip, pen: &Pen| clip.is_rect() && matches!(pen.ink, Ink::Solid(_)) && pen.smask.is_none();
+        let ok = |c: &Cmd| match c {
+            Cmd::Shape { clip, pen, .. } => plain(clip, pen),
+            // Las letras van con los sellos de su cinta.
+            Cmd::Later { later, clip, pen } => plain(clip, pen) && !later.later.stamps(room),
+            _ => false,
+        };
+        if !self.cmds.iter().all(ok) {
+            return None;
+        }
+        self.ripen();
+        let mut bytes = 0usize;
+        for c in &self.cmds {
+            if let Cmd::Shape { shape, .. } = c {
+                let b = shape.bounds();
+                // Lo de dentro va por tramos: lo que ocupa es sobre todo el borde.
+                bytes = bytes.saturating_add(shape.bytes()).saturating_add(b.width() as usize * b.height() as usize * 4);
+            }
+        }
+        if bytes > most {
+            return None;
+        }
+        let mut list = Vec::with_capacity(self.cmds.len());
+        for c in &mut self.cmds {
+            let Cmd::Shape { shape, clip, pen } = std::mem::replace(c, Cmd::Gone) else { continue };
+            let Ink::Solid(rgb) = pen.ink else { continue };
+            let kept = match shape {
+                Held::Kept(k) => k,
+                Held::Own(shape) => {
+                    let b = shape.bounds();
+                    let first = b.y0.max(0) / self.rows;
+                    let n = ((b.y1.min(self.h) - 1) / self.rows - first + 1).max(0) as usize;
+                    Arc::new(Kept { shape, rows: self.rows, first, covs: (0..n).map(|_| OnceLock::new()).collect() })
+                }
+            };
+            list.push((kept.clone(), clip.clone(), rgb, pen.alpha, pen.blend));
+            *c = Cmd::Shape { shape: Held::Kept(kept), clip, pen };
+        }
+        Some(Solved { list, bytes })
+    }
+
+    /// Apunta otra vez lo de un formulario resuelto.
+    pub(crate) fn repeat(&mut self, s: &Solved) {
+        for (kept, clip, rgb, alpha, blend) in &s.list {
+            self.held_shape(Held::Kept(kept.clone()), clip, &Paint { src: Source::Solid(*rgb), alpha: *alpha, blend: *blend, smask: None });
+        }
+    }
+
+    /// La medida de la página en la que pinta.
+    pub(crate) fn size(&self) -> (i32, i32) {
+        (self.w, self.h)
     }
 
     /// Whether it is time to give up, by the clock.
@@ -1219,10 +1344,7 @@ impl Tape {
                     if y0 < y1 {
                         stays = (((y0 / rows) as u32).max(filed.0), (((y1 - 1) / rows) as u32).min(filed.1));
                         self.cmds[k as usize] = match shape {
-                            Made::Shape(mut shape) => {
-                                shape.lone = true;
-                                Cmd::Shape { shape, clip, pen }
-                            }
+                            Made::Shape(shape) => Cmd::Shape { shape: Held::Own(shape), clip, pen },
                             Made::Word(word) => Cmd::Word { word: Box::new(word), clip, pen },
                             Made::Nothing => Cmd::Gone,
                         };

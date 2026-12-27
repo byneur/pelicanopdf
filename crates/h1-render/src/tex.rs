@@ -2,6 +2,7 @@
 //! (textures in their own space, sampled through an affine map with a box
 //! filter) and device-space layers used as paint sources.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use h1_core::geom::{IRect, Matrix};
@@ -9,6 +10,11 @@ use h1_core::sys::{SharedMut, pool};
 
 use crate::canvas::Shader;
 use crate::tape::{BAND_VALUES, PARTS_WORTH};
+
+/// Texels desde los que compensa repartir las sumas de una textura.
+const WORTH: usize = 1 << 15;
+/// Columnas que se suman juntas de arriba abajo.
+const ABREAST: usize = 64;
 
 /// The least alpha taken for opaque: sums of parts that make a whole fall short of it by their
 /// rounding, and no further.
@@ -32,19 +38,53 @@ impl Tex {
     pub fn new(px: &[f32], w: usize, h: usize, periodic: bool) -> Tex {
         let sw = w + 1;
         let mut sat = vec![0.0f64; sw * (h + 1) * 4];
-        let opaque = w > 0 && h > 0 && px[..w * h * 4].chunks_exact(4).all(|p| p[3] >= OPAQUE);
-        for y in 0..h {
-            let mut acc = [0.0f64; 4];
-            for x in 0..w {
-                let s = &px[(y * w + x) * 4..][..4];
-                let up = (y * sw + x + 1) * 4;
-                let at = ((y + 1) * sw + x + 1) * 4;
-                for j in 0..4 {
-                    acc[j] += s[j] as f64;
-                    sat[at + j] = sat[up + j] + acc[j];
+        let pool = pool();
+        // Primero cada fila por su lado, y luego lo de arriba abajo por columnas: son las mismas
+        // sumas en el mismo orden que yendo fila a fila, así que da igual quién las haga.
+        let parts = if w * h < WORTH { 1 } else { h.min(4 * pool.threads()) };
+        let opaque = AtomicBool::new(w > 0 && h > 0);
+        {
+            let cells = SharedMut::new(&mut sat[..]);
+            pool.run(parts, |i| {
+                let (from, to) = (h * i / parts, h * (i + 1) / parts);
+                // SAFETY: cada parte escribe solo en sus filas, que no son de ninguna otra.
+                let sat = unsafe { &mut cells.get()[(from + 1) * sw * 4..(to + 1) * sw * 4] };
+                let mut all = true;
+                for y in from..to {
+                    let row = &px[y * w * 4..][..w * 4];
+                    let out = &mut sat[(y - from) * sw * 4 + 4..][..w * 4];
+                    let mut acc = [0.0f64; 4];
+                    for (o, s) in out.as_chunks_mut::<4>().0.iter_mut().zip(row.as_chunks::<4>().0) {
+                        for j in 0..4 {
+                            acc[j] += s[j] as f64;
+                        }
+                        *o = acc;
+                        all &= s[3] >= OPAQUE;
+                    }
                 }
-            }
+                if !all {
+                    opaque.store(false, Ordering::Relaxed);
+                }
+            });
         }
+        let parts = if parts == 1 { 1 } else { w.div_ceil(ABREAST).min(4 * pool.threads()) };
+        {
+            let cells = SharedMut::new(&mut sat[..]);
+            pool.run(parts, |i| {
+                let (from, to) = ((w * i / parts + 1) * 4, (w * (i + 1) / parts + 1) * 4);
+                for y in 2..=h {
+                    // SAFETY: cada parte lee y escribe solo en sus columnas, y las dos filas son otras.
+                    let (up, at) = unsafe {
+                        let p = cells.get().as_mut_ptr();
+                        (std::slice::from_raw_parts(p.add((y - 1) * sw * 4 + from), to - from), std::slice::from_raw_parts_mut(p.add(y * sw * 4 + from), to - from))
+                    };
+                    for (a, u) in at.iter_mut().zip(up) {
+                        *a += u;
+                    }
+                }
+            });
+        }
+        let opaque = opaque.into_inner();
         Tex { w, h, sat, periodic, opaque }
     }
 

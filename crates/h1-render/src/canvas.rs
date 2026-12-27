@@ -807,8 +807,7 @@ impl Canvas {
         match &mut self.tape {
             Some(t) => t.later(later, clip, p),
             None => {
-                if let Some(mut s) = later.make(&mut h1_core::raster::Raster::new()) {
-                    s.lone = true;
+                if let Some(s) = later.make(&mut h1_core::raster::Raster::new()) {
                     self.fill_mask(Mask::Shape(s), clip, p);
                 }
             }

@@ -249,7 +249,10 @@ where
         for i in 1..cuts.threads {
             // Fewer threads than wanted will do.
             let p = &p;
-            let _ = std::thread::Builder::new().spawn_scoped(scope, move || p.work(None, slowness(cuts.threads - i)));
+            let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
+                crate::sys::hurry();
+                p.work(None, slowness(cuts.threads - i))
+            });
         }
         {
             let _alarm = Alarm(&p);
@@ -332,6 +335,7 @@ where
     std::thread::scope(|scope| {
         for _ in 1..threads.min(n) {
             let _ = std::thread::Builder::new().spawn_scoped(scope, || {
+                crate::sys::hurry();
                 let _halt = Halt(&state, &news, false);
                 let mut st = lock();
                 while !st.stop {

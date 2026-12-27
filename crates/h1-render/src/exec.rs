@@ -520,6 +520,7 @@ fn serve<R>(fleet: &Fleet<'_>, threads: usize, f: impl FnOnce() -> R) -> R {
         for _ in 1..threads {
             // Fewer threads than wanted will do.
             let _ = std::thread::Builder::new().spawn_scoped(scope, || {
+                h1_core::sys::hurry();
                 while !over.load(Ordering::Acquire) {
                     // What is asked of the fleet comes without news.
                     if !fleet.help() {

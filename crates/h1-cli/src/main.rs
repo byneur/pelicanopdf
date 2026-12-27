@@ -183,6 +183,14 @@ fn run(args: Vec<OsString>) -> i32 {
         let until = patience.and_then(|p| from.checked_add(p));
         let r = catch_unwind(AssertUnwindSafe(|| renderer.render(n as usize - 1, side, until)));
         let secs = t.elapsed().as_secs_f64();
+        #[cfg(feature = "mac")]
+        let secs = {
+            let (saved, shared, runs) = h1_core::sys::mac::take();
+            if h1_core::sys::mac::on() {
+                eprintln!("mac {n} {:.3} serie {:.3} repartido {:.3} veces {runs}", (secs - saved) * 1e3, (secs - saved - shared) * 1e3, shared * 1e3);
+            }
+            secs - saved
+        };
         due(start, t, None);
         match r {
             Ok(Ok(img)) => {

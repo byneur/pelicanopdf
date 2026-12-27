@@ -62,10 +62,16 @@ version = "0.1.0"
 [[package]]
 name = "h1-jpeg"
 version = "0.1.0"
+dependencies = [
+ "h1-core",
+]
 
 [[package]]
 name = "h1-jpx"
 version = "0.3.0"
+dependencies = [
+ "h1-core",
+]
 
 [[package]]
 name = "h1-mesh"

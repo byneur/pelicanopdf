@@ -237,7 +237,10 @@ pub fn run<'a>(
     std::thread::scope(|scope| {
         for _ in 1..threads {
             // Fewer threads than wanted will do.
-            let _ = std::thread::Builder::new().spawn_scoped(scope, || pipeline.work());
+            let _ = std::thread::Builder::new().spawn_scoped(scope, || {
+                h1_core::sys::hurry();
+                pipeline.work()
+            });
         }
         pipeline.work();
     });

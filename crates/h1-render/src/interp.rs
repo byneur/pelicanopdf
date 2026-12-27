@@ -29,6 +29,8 @@ mod annot;
 mod exec;
 #[path = "field.rs"]
 mod field;
+#[path = "formkept.rs"]
+mod formkept;
 #[path = "formtex.rs"]
 mod formtex;
 #[path = "image.rs"]
@@ -191,6 +193,8 @@ pub struct Cache {
     image_bytes: usize,
     /// Isolated groups seen so far, by form, texture width and height.
     form_tex: HashMap<(usize, u32, u32), Vec<FormTex>>,
+    /// Los formularios que se pintan sin más, por su clave, para los que se repiten.
+    kept: HashMap<usize, Vec<formkept::Seen>>,
     /// Tells one drawing of a page from the next.
     pub(crate) drawing: usize,
     fallback_font: Option<Arc<Font>>,
@@ -247,6 +251,7 @@ impl Cache {
             self.forms.clear();
             self.textures.clear();
             self.form_tex.clear();
+            self.kept.clear();
             self.bytes = 0;
         }
     }
@@ -260,6 +265,7 @@ impl Cache {
         self.forms.clear();
         self.textures.clear();
         self.form_tex.clear();
+        self.kept.clear();
         self.bytes = 0;
         self.fonts.clear();
         self.forget_images();
@@ -504,6 +510,8 @@ pub struct Interp<'a> {
     /// De las letras que se rellenan y se trazan a la vez, por qué lado queda lo de fuera (véase
     /// [`h1_core::stroke::outside`]).
     sides: HashMap<usize, (Arc<Path>, Option<Side>)>,
+    /// Se está viendo de qué está hecho un formulario (véase [`formkept`]).
+    solving: bool,
     /// The ink of glyphs drawn smaller than a pixel.
     inks: lod::Inks,
     /// Room for the outlines drawn smaller than a pixel.
@@ -631,6 +639,7 @@ impl<'a> Interp<'a> {
             text: TextObject::default(),
             glyphs: Vec::new(),
             sides: HashMap::new(),
+            solving: false,
             inks: lod::Inks::default(),
             outline: lod::Outline::default(),
             tiny: None,
@@ -1338,7 +1347,9 @@ impl<'a> Interp<'a> {
             let both = if how == Together::Group { self.begin_both(self.inked(&self.t.path, &self.t.gs.ctm, lim)) } else { None };
             let lim = if both.is_some() { self.reach() } else { lim };
             let mut under = None;
-            if let Some(rule) = fill.filter(|_| stroke || !self.fill_tiny(lim)) {
+            if let Some(rule) = fill.filter(|_| stroke || !self.fill_tiny(lim))
+                && !(how == Together::Apart && self.fill_later(rule, lim, stroke))
+            {
                 // A stroke painted after it, apart, takes nothing from a fill that covers the clip.
                 let path = std::mem::take(&mut self.t.path);
                 let cov = self.fill_cover(&path, rule, lim, !stroke || how == Together::Apart);
@@ -1404,6 +1415,18 @@ impl<'a> Interp<'a> {
             }
         }
         self.t.path.clear();
+    }
+
+    /// Deja para luego, y entre todos los hilos, el relleno del camino si tiene bastante de lo que
+    /// hacer. Dice si lo ha hecho. `again`: el camino se usa aún después.
+    fn fill_later(&mut self, rule: FillRule, lim: IRect, again: bool) -> bool {
+        // Bajo un recorte que no es un rectángulo hay que ver antes si lo tapa todo.
+        if self.t.path.pts.len() < WORTH_LATER || !self.t.gs.clip.is_rect() || !self.leaves_for_later(false) {
+            return false;
+        }
+        let path = if again || self.t.pending_clip.is_some() { self.t.path.clone() } else { std::mem::take(&mut self.t.path) };
+        self.paint_later(h1_core::later::Later::fill(lim, path, rule, self.t.gs.ctm), false);
+        true
     }
 
     /// What `path` covers within `lim` when filled, to paint with the fill of the state; nothing if
@@ -1768,7 +1791,9 @@ impl<'a> Interp<'a> {
                 // another, is not for what the group holds.
                 self.t.gs.stroke_alpha = 1.0;
             }
-            self.run_form(form);
+            if whole || !self.draw_kept(form) {
+                self.run_form(form);
+            }
         }
         self.t.gs = saved;
     }
@@ -2045,6 +2070,9 @@ impl<'a> Interp<'a> {
     }
 
 }
+
+/// Puntos de un camino desde los que se deja su relleno para luego: con menos, cuesta más apuntarlo.
+const WORTH_LATER: usize = 16;
 
 /// The longest side, in texels, of the texture of a pattern.
 const MOST_TEXELS: f64 = 4096.0;

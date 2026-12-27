@@ -24,6 +24,8 @@ pub struct Later {
     /// De cada parte, si además de trazarse se rellena, el lado por el que queda lo de fuera según
     /// se recorre donde está el plumín.
     sides: Vec<Side>,
+    /// Si no comparte borde con nada, como las letras y los trazos (véase [`Shape::lone`]).
+    lone: bool,
     /// A box that holds the points of them all, on the device: x0, y0, x1, y1.
     hull: [f64; 4],
     /// About how many bytes the shape will be.
@@ -33,7 +35,19 @@ pub struct Later {
 impl Later {
     /// A shape of the pixels of `lim`, with nothing in it yet.
     pub fn new(lim: IRect, rule: FillRule) -> Later {
-        Later { lim, rule, parts: Vec::new(), pen: None, sides: Vec::new(), hull: [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], bytes: size_of::<Shape>() }
+        Later { lim, rule, parts: Vec::new(), pen: None, sides: Vec::new(), lone: true, hull: [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], bytes: size_of::<Shape>() }
+    }
+
+    /// El relleno de `path`, que puede compartir borde con otras figuras.
+    pub fn fill(lim: IRect, path: Path, rule: FillRule, m: Matrix) -> Later {
+        let b = m.transform_rect(&path.bounds());
+        // Lo que no se puede medir puede estar en cualquier parte.
+        let known = [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite());
+        let b = if known { b } else { Rect::new(lim.x0 as f64, lim.y0 as f64, lim.x1 as f64, lim.y1 as f64) };
+        let mut later = Later::new(lim, rule);
+        later.lone = false;
+        later.add(Arc::new(path), m, &b);
+        later
     }
 
     /// El trazo de `path` con un plumín que no hace rayas: son las que obligan a contar, y a veces
@@ -139,7 +153,8 @@ impl Later {
     /// hay alrededor de la página que puede perderse.
     pub fn stamps(&self, room: IRect) -> bool {
         let h = &self.hull;
-        self.rule == FillRule::NonZero
+        self.lone
+            && self.rule == FillRule::NonZero
             && h[0] >= room.x0 as f64
             && h[1] >= room.y0 as f64
             && h[2] <= room.x1 as f64
@@ -226,7 +241,9 @@ impl Later {
     /// The shape, or `None` when nothing would be painted. The same whoever makes it.
     pub fn make(&self, r: &mut Raster) -> Option<Shape> {
         self.feed(r);
-        r.finish_shape(self.rule)
+        let mut shape = r.finish_shape(self.rule)?;
+        shape.lone = self.lone;
+        Some(shape)
     }
 }
 

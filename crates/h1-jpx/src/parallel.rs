@@ -1,6 +1,5 @@
 //! Spreading independent jobs over a few threads.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 /// More threads than this gain little on one image.
@@ -18,23 +17,5 @@ pub(crate) fn for_each<S>(
     new_state: impl Fn() -> S + Sync,
     job: impl Fn(&mut S, usize) + Sync,
 ) {
-    let next = AtomicUsize::new(0);
-    let work = || {
-        let mut state = new_state();
-        loop {
-            let i = next.fetch_add(1, Ordering::Relaxed);
-            if i >= count {
-                break;
-            }
-            job(&mut state, i);
-        }
-    };
-    thread::scope(|scope| {
-        for _ in 1..threads.min(count) {
-            if thread::Builder::new().spawn_scoped(scope, work).is_err() {
-                break;
-            }
-        }
-        work();
-    });
+    h1_core::sys::crew(threads, count, new_state, job);
 }

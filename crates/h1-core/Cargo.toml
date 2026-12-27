@@ -9,6 +9,8 @@ rust-version.workspace = true
 [features]
 # Scope timers (h1_core::prof): only for measuring.
 prof = []
+# Cuenta lo que tardaría en un Mac de ocho núcleos rápidos (h1_core::sys::mac): solo para medir.
+mac = []
 
 [dependencies]
 h1-brotli = { path = "../h1-brotli" }

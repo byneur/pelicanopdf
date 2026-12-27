@@ -348,6 +348,27 @@ fn images_of_every_shape() {
     }
 }
 
+/// Las sanas se reparten de verdad, haya marcas o no: si no, las demás pruebas no dirían nada.
+#[test]
+fn sound_images_are_shared_out() {
+    let mut rng = Rng(0x3C6E_F372_FE94_F82B);
+    let done = || crate::spread::DONE.with(|d| d.get());
+    for name in ["large_420.jpg", "large_422.jpg", "large_444.jpg", "large_420_restarts.jpg", "large_grey.jpg", "large_cmyk.jpg"] {
+        let before = done();
+        assert!(agrees(&load(name), None, 1, 4), "{name}");
+        assert_eq!(done(), before + 1, "{name}");
+    }
+    for restart in [0u16, 1, 10, 50, 100] {
+        for samp in [vec![(1u8, 1u8)], vec![(1, 1), (1, 1), (1, 1)], vec![(2, 2), (1, 1), (1, 1)], vec![(2, 1), (1, 1), (1, 1), (2, 1)]] {
+            let shape = Shape { width: 800, height: 600, samp, restart, adobe: None };
+            let (data, _) = image(&mut rng, &shape);
+            let before = done();
+            assert!(agrees(&data, None, 1, 3));
+            assert_eq!(done(), before + 1, "{:?} restart {restart}", shape.samp);
+        }
+    }
+}
+
 #[test]
 fn spoilt_images_of_every_shape() {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);

@@ -231,3 +231,64 @@ endstream endobj",
         assert!(begun.elapsed() < Duration::from_secs(60), "{:?}", begun.elapsed());
     }
 }
+
+/// Lo que se guarda de un formulario que se repite tal cual vale lo mismo que volver a ejecutarlo, y
+/// solo se usa donde nada ha cambiado.
+#[test]
+fn a_form_painted_again_is_the_same() {
+    let rose: String = (0..12)
+        .map(|i| {
+            let (x, y) = (8 + i % 4 * 24, 10 + i / 4 * 30);
+            format!("{x} {y} m {} {} {} {} {} {y} c {} {} {} {} {x} {y} c h {} ", x + 4, y + 21, x + 9, y + 17, x + 20, x + 13, y - 9, x + 5, y - 7, ["f", "f*", "B", "S"][i % 4])
+        })
+        .collect();
+    let letters = format!("BT /F 9 Tf 5 50 Td (no) Tj ET {rose}");
+    let veil = format!("{rose} /G gs 0 0 60 60 re f");
+    let kinds = [("", &rose), ("/Group<</S/Transparency>>", &rose), ("", &letters), ("", &veil)];
+    for (kind, (extra, form)) in kinds.into_iter().enumerate() {
+        let objects = format!(
+            "10 0 obj<</Type/XObject/Subtype/Form/BBox[3 3 97 90]{extra}/Resources<</ExtGState<</G<</ca .5>>>>/Font<</F<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>>>>>/Length {}>>stream\n{form}\nendstream endobj",
+            form.len()
+        );
+        let states = [
+            "1 0 0 rg /X Do",
+            "1 0 0 rg /X Do",
+            "1 0 0 rg /X Do 0 0 1 rg 0 0 50 100 re f /X Do",
+            "0 .5 0 rg /X Do",
+            "q .5 0 0 .5 9 9 cm /X Do Q",
+            "q 20 20 41.5 33.3 re W n /X Do Q",
+            "q 20 20 41.5 33.3 re W n /X Do Q /X Do",
+            "q 50 10 m 90 50 l 50 90 l 10 50 l h W n /X Do Q",
+            "/H gs /X Do",
+            "/M gs /X Do",
+            "3 w /X Do",
+        ];
+        let mut sure = Vec::new();
+        for s in states {
+            sure.push(page(s, "/XObject<</X 10 0 R>>/ExtGState<</H<</ca .4/CA .4>>/M<</BM/Multiply>>>>", &objects, 300).rgb);
+        }
+        // Las mismas páginas en un solo documento, cada una varias veces y salteadas.
+        let mut kids = String::new();
+        let mut pages = String::new();
+        for (i, s) in states.iter().enumerate() {
+            let k = 20 + 2 * i;
+            kids += &format!("{k} 0 R ");
+            pages += &format!(
+                "{k} 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]/Contents {} 0 R/Resources<</XObject<</X 10 0 R>>/ExtGState<</H<</ca .4/CA .4>>/M<</BM/Multiply>>>>>>>>endobj\n{} 0 obj<</Length {}>>stream\n{s}\nendstream endobj\n",
+                k + 1,
+                k + 1,
+                s.len()
+            );
+        }
+        let pdf = format!("%PDF-1.7\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[{kids}]/Count {}>>endobj\n{pages}{objects}\ntrailer<</Root 1 0 R>>\n%%EOF", states.len());
+        let mut renderer = Renderer::new(Document::from_bytes(pdf.into_bytes()).unwrap());
+        renderer.fine = Fine::Never;
+        for turn in 0..40 {
+            let i = turn * 7 % states.len();
+            assert!(renderer.render(i, 300, None).unwrap().rgb == sure[i], "formulario {kind}, estado {i}, vuelta {turn}");
+        }
+        // De otro tamaño no vale lo guardado.
+        let small = renderer.render(0, 170, None).unwrap().rgb;
+        assert!(small == page(states[0], "/XObject<</X 10 0 R>>", &objects, 170).rgb, "formulario {kind}");
+    }
+}

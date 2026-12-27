@@ -15,6 +15,8 @@ path = "src/main.rs"
 [features]
 # Scope timers on stderr at the end (h1_core::prof): only for measuring.
 prof = ["h1-core/prof"]
+# Cuenta lo que tardaría en un Mac de ocho núcleos rápidos (h1_core::sys::mac): solo para medir.
+mac = ["h1-core/mac"]
 
 [dependencies]
 h1-core = { path = "../h1-core" }

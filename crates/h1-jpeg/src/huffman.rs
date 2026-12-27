@@ -232,6 +232,45 @@ impl<'a> BitReader<'a> {
         self.marker = Some(m);
     }
 
+    /// Dónde está el siguiente bit por leer, contado desde el principio de los datos: el mismo número
+    /// para dos lectores que estén en el mismo sitio, vengan de donde vengan.
+    pub fn place(&self) -> u64 {
+        let mut p = self.pos;
+        if self.marker.is_some() {
+            p -= 2;
+        }
+        if self.marker.is_some() || self.eof {
+            // Lo que rellena antes de una marca.
+            while p > 0 && self.data[p - 1] == 0xFF {
+                p -= 1;
+            }
+        }
+        let held = self.bits.div_ceil(8);
+        for _ in 0..held {
+            p = p.saturating_sub(1);
+            // El cero que dice que un 0xFF no es una marca.
+            if p > 0 && self.data[p] == 0 && self.data[p - 1] == 0xFF {
+                p -= 1;
+            }
+        }
+        p as u64 * 8 + u64::from(held * 8 - self.bits)
+    }
+
+    /// Un lector que sigue donde dice [`BitReader::place`].
+    pub fn at_place(data: &'a [u8], place: u64) -> Self {
+        let mut r = Self::new(data, (place / 8) as usize);
+        r.refill();
+        let skip = (place % 8) as u32;
+        r.buf <<= skip;
+        r.bits = r.bits.saturating_sub(skip);
+        r
+    }
+
+    /// Si ya no hay más códigos: lo que sigue es una marca o el final.
+    pub fn over(&self) -> bool {
+        self.eof || self.marker.is_some()
+    }
+
     #[inline]
     pub fn discard_bits(&mut self) {
         self.buf = 0;

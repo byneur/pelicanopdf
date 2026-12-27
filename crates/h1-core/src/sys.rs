@@ -396,6 +396,10 @@ impl Pool {
         if total == 0 {
             return;
         }
+        #[cfg(feature = "mac")]
+        if total > 1 && !IN_POOL.with(|c| c.get()) && mac::on() {
+            return mac::run(total, seats(total, self.threads, self.fast), self.fast, mac::WAKE, f);
+        }
         if total == 1 || self.threads == 1 || IN_POOL.with(|c| c.get()) {
             for i in 0..total {
                 f(i);
@@ -485,9 +489,69 @@ pub fn pool() -> &'static Pool {
         if n == 0 {
             n = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(1);
         }
+        #[cfg(feature = "mac")]
+        if mac::on() {
+            // Los de un M1 Pro. Nadie espera: con el simulador trabaja un hilo solo.
+            return Pool::new(10, 8);
+        }
         let n = n.clamp(1, 64);
         Pool::new(n, fast_cores().filter(|_| !told).unwrap_or(n))
     })
+}
+
+/// Cuánto tardaría en una máquina con muchos núcleos lo que aquí se hace en uno. Para medir en una que
+/// tiene pocos: con `H1_MAC` en el entorno cada trabajo de [`Pool::run`] se hace entero en el hilo que
+/// lo encarga, cronometrando sus partes, y se apunta lo que se habría ahorrado repartiéndolas.
+#[cfg(feature = "mac")]
+pub mod mac {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    static SAVED: AtomicU64 = AtomicU64::new(0);
+    static SHARED: AtomicU64 = AtomicU64::new(0);
+    static RUNS: AtomicU64 = AtomicU64::new(0);
+
+    pub fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("H1_MAC").is_some())
+    }
+
+    /// Lo que tarda en despertar el primer hilo que ayuda, y cada uno de los siguientes, en ns…
+    pub(super) const WAKE: (u64, u64) = (8_000, 2_000);
+    /// … y en ponerse en marcha los que hay que crear.
+    pub(super) const BIRTH: (u64, u64) = (25_000, 15_000);
+
+    #[inline(never)]
+    pub(super) fn run<F: FnMut(usize)>(total: usize, n: usize, fast: usize, wake: (u64, u64), mut f: F) {
+        // Cuándo queda libre cada hilo. Los núcleos lentos hacen más o menos un tercio.
+        let mut free: Vec<u64> = (0..n as u64).map(|k| if k == 0 { 0 } else { wake.0 + wake.1 * k }).collect();
+        let (mut sum, mut end) = (0, 0);
+        let was = IN_POOL.with(|c| c.replace(true));
+        let before = SAVED.load(Ordering::Relaxed);
+        for i in 0..total {
+            let t = Instant::now();
+            let at = SAVED.load(Ordering::Relaxed);
+            f(i);
+            // Dentro puede haberse repartido algo a su vez.
+            let ns = (t.elapsed().as_nanos() as u64).saturating_sub(SAVED.load(Ordering::Relaxed) - at);
+            sum += t.elapsed().as_nanos() as u64;
+            let k = (0..n).min_by_key(|&k| free[k]).unwrap_or(0);
+            free[k] += if k >= fast { 3 * ns } else { ns };
+            end = end.max(free[k]);
+        }
+        IN_POOL.with(|c| c.set(was));
+        SAVED.store(before + sum.saturating_sub(end), Ordering::Relaxed);
+        if !was {
+            SHARED.fetch_add(end, Ordering::Relaxed);
+            RUNS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Desde la última vez: los segundos ahorrados, los que llevaría lo repartido y cuántas veces.
+    pub fn take() -> (f64, f64, u64) {
+        let s = |a: &AtomicU64| a.swap(0, Ordering::Relaxed) as f64 / 1e9;
+        (s(&SAVED), s(&SHARED), RUNS.swap(0, Ordering::Relaxed))
+    }
 }
 
 /// Lets go of `x` without the caller waiting for it: giving much memory back to the system takes long,
@@ -500,6 +564,48 @@ pub fn drop_aside<T: Send + 'static>(x: T) {
 /// Whether this thread is doing its part of what [`Pool::run`] hands out.
 pub fn shared_out() -> bool {
     IN_POOL.with(|c| c.get())
+}
+
+/// Hace `f(estado, i)` para cada `i` de `0..total` entre `threads` hilos como mucho, cada uno con su
+/// `state()`. Lo hacen los del equipo; si este ya es uno de ellos, que están a otra cosa, otros nuevos.
+pub fn crew<S>(threads: usize, total: usize, state: impl Fn() -> S + Sync, f: impl Fn(&mut S, usize) + Sync) {
+    let threads = threads.min(total);
+    #[cfg(feature = "mac")]
+    if threads > 1 && mac::on() {
+        let mut s = state();
+        return mac::run(total, threads, threads, if shared_out() { mac::BIRTH } else { mac::WAKE }, |i| f(&mut s, i));
+    }
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut s = state();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= total {
+                break;
+            }
+            f(&mut s, i);
+        }
+    };
+    if threads < 2 {
+        work();
+    } else if !shared_out() && threads <= pool().threads() {
+        pool().run(threads, |_| work());
+    } else {
+        std::thread::scope(|scope| {
+            for _ in 1..threads {
+                let help = || {
+                    IN_POOL.with(|c| c.set(true));
+                    hurry();
+                    work();
+                };
+                // Con menos hilos de los pedidos también vale.
+                if std::thread::Builder::new().spawn_scoped(scope, help).is_err() {
+                    break;
+                }
+            }
+            work();
+        });
+    }
 }
 
 /// How many threads to give to work whose results are taken in order. There a thread on a core slower

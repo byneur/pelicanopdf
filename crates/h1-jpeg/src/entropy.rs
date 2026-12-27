@@ -151,6 +151,32 @@ pub(crate) fn decode_sequential_block(
     Ok(dc_only)
 }
 
+/// Pasa por encima de un bloque, con los mismos reparos que [`decode_sequential_block`]: solo se
+/// queda con lo que cambia `dc_pred`.
+#[inline]
+pub(crate) fn skip_sequential_block(reader: &mut BitReader<'_>, dc_table: &HuffmanTable, ac_table: &HuffmanTable, dc_pred: &mut i32) -> Result<(), EntropyStop> {
+    *dc_pred = dc_pred.wrapping_add(reader.decode_dc(dc_table, 15)?);
+    let mut k = 1usize;
+    while k < 64 {
+        match reader.decode_ac_fast(ac_table)?.0 {
+            0xFF => break,
+            0xFE => {
+                k += 16;
+                if k > 64 {
+                    return Err(EntropyStop::Corrupt);
+                }
+            }
+            run => {
+                k += usize::from(run) + 1;
+                if k > 64 {
+                    return Err(EntropyStop::Corrupt);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Fills MCUs `[start_col..end_col)` of the strip buffers with mid-gray (`128`).
 fn fill_strip_mcu_range(strips: &mut [Vec<u8>], layout: &ImageLayout, start_col: usize, end_col: usize) {
     if start_col >= end_col {

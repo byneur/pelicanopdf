@@ -61,7 +61,12 @@ fn same_paint(a: &PaintState, b: &PaintState) -> bool {
 }
 
 impl Inherit {
-    fn same(&self, o: &Inherit) -> bool {
+    /// Lo que ve un formulario del estado `gs`, y de los recursos `res` si no trae los suyos.
+    pub(super) fn of(gs: &GState, res: Option<Arc<Dict>>, no_color: bool) -> Inherit {
+        Inherit { fill: gs.fill.clone(), stroke: gs.stroke.clone(), line: gs.line.clone(), text: gs.text.clone(), res, no_color }
+    }
+
+    pub(super) fn same(&self, o: &Inherit) -> bool {
         let (l, m) = (&self.line, &o.line);
         let (t, u) = (&self.text, &o.text);
         self.no_color == o.no_color
@@ -128,14 +133,7 @@ impl<'a> Interp<'a> {
         let dh = b.height() * m.c.hypot(m.d) / self.os;
         let (Some(tw), Some(th)) = (side(dw), side(dh)) else { return false };
         let Some(inv) = m.invert() else { return false };
-        let inherit = Inherit {
-            fill: saved.fill.clone(),
-            stroke: saved.stroke.clone(),
-            line: saved.line.clone(),
-            text: saved.text.clone(),
-            res: if form.resources.is_none() { self.res.clone() } else { None },
-            no_color: self.t.no_color,
-        };
+        let inherit = Inherit::of(saved, if form.resources.is_none() { self.res.clone() } else { None }, self.t.no_color);
         let key = (form.key, tw, th);
         // Fewer texels per pixel of the page than a texture should have.
         let coarse = (tw as f64 / dw).min(th as f64 / dh) * self.dev < OVERSAMPLE;
