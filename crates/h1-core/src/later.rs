@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::geom::{IRect, Matrix, Rect};
 use crate::path::Path;
-use crate::raster::{FillRule, Raster, Shape};
+use crate::raster::{FARTHEST, FillRule, Raster, Shape, Stamp};
 use crate::stroke::{StrokeStyle, reach, stroke_into};
 
 /// Pixels added around the box of the outlines for [`Later::bounds`]: the points of a curve are
@@ -18,8 +18,9 @@ pub struct Later {
     lim: IRect,
     rule: FillRule,
     parts: Vec<(Arc<Path>, Matrix)>,
-    /// The pen the parts are stroked with, if they are not filled.
-    pen: Option<StrokeStyle>,
+    /// The pen the parts are stroked with, if they are not filled, and what takes to the device
+    /// what it strokes: the matrix of each part takes it to where the pen is.
+    pen: Option<(StrokeStyle, Matrix)>,
     /// A box that holds the points of them all, on the device: x0, y0, x1, y1.
     hull: [f64; 4],
     /// About how many bytes the shape will be.
@@ -43,11 +44,112 @@ impl Later {
         let known = [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite());
         let b = if known { b } else { Rect::new(lim.x0 as f64, lim.y0 as f64, lim.x1 as f64, lim.y1 as f64) };
         let mut later = Later::new(lim, FillRule::NonZero);
-        later.pen = Some(style);
-        later.add(Arc::new(path), m, &b);
+        later.pen = Some((style, m));
+        later.add(Arc::new(path), Matrix::IDENTITY, &b);
         // Tiene dos lados.
         later.bytes = later.bytes.saturating_mul(2);
         later
+    }
+
+    /// El trazo de todas las partes de `of`, unas letras cuya matriz las lleva a donde está el
+    /// plumín, que `m` lleva a la página. Las cajas con las que se añadieron, y `lim`, son las de
+    /// la página.
+    pub fn strokes(mut of: Later, style: StrokeStyle, m: Matrix) -> Later {
+        debug_assert!(style.dash.is_empty() && of.pen.is_none());
+        let grow = reach(&style, &m);
+        let h = of.hull;
+        of.hull = [h[0] - grow, h[1] - grow, h[2] + grow, h[3] + grow];
+        if !of.hull.iter().all(|v| v.is_finite()) {
+            of.hull = [of.lim.x0 as f64, of.lim.y0 as f64, of.lim.x1 as f64, of.lim.y1 as f64];
+        }
+        of.pen = Some((style, m));
+        of.bytes = of.bytes.saturating_mul(2);
+        of
+    }
+
+    /// Todas las partes en un solo contorno, donde las lleva su matriz.
+    pub fn joined(&self) -> Path {
+        let mut all = Path::new();
+        for (path, m) in &self.parts {
+            all.append(path, m);
+        }
+        all
+    }
+
+    /// Lo que hay que pintar.
+    pub fn parts(&self) -> &[(Arc<Path>, Matrix)] {
+        &self.parts
+    }
+
+    /// Los píxeles entre los que ha de quedarse.
+    pub fn lim(&self) -> IRect {
+        self.lim
+    }
+
+    /// Dónde cae en la página el origen de la parte `i`.
+    pub fn origin(&self, i: usize) -> (f64, f64) {
+        let m = &self.parts[i].1;
+        match &self.pen {
+            None => (m.e, m.f),
+            Some((_, to)) => {
+                let p = to.apply(m.e, m.f);
+                (p.x, p.y)
+            }
+        }
+    }
+
+    /// Lo que hace que dos partes de la misma letra sean iguales salvo por el sitio: por dónde
+    /// pasa la letra, y el número de su plumín entre los `pens` vistos.
+    pub fn form(&self, i: usize, pens: &mut Vec<(StrokeStyle, Matrix)>) -> [u64; 6] {
+        let (path, m) = &self.parts[i];
+        let pen = match &self.pen {
+            None => 0,
+            Some((s, to)) => {
+                let same = |p: &(StrokeStyle, Matrix)| {
+                    let (a, b) = (&p.0, &p.1);
+                    (a.width, a.cap, a.join, a.miter_limit) == (s.width, s.cap, s.join, s.miter_limit) && [b.a, b.b, b.c, b.d] == [to.a, to.b, to.c, to.d]
+                };
+                match pens.iter().rposition(same) {
+                    Some(k) => k + 1,
+                    None => {
+                        pens.push((s.clone(), *to));
+                        pens.len()
+                    }
+                }
+            }
+        };
+        [Arc::as_ptr(path) as usize as u64, m.a.to_bits(), m.b.to_bits(), m.c.to_bits(), m.d.to_bits(), pen as u64]
+    }
+
+    /// Si sus partes pueden hacerse como sellos sin gastar en lo que no se ve: `room` es lo que
+    /// hay alrededor de la página que puede perderse.
+    pub fn stamps(&self, room: IRect) -> bool {
+        let h = &self.hull;
+        self.rule == FillRule::NonZero
+            && h[0] >= room.x0 as f64
+            && h[1] >= room.y0 as f64
+            && h[2] <= room.x1 as f64
+            && h[3] <= room.y1 as f64
+            && (0..self.parts.len()).all(|i| {
+                let (x, y) = self.origin(i);
+                x.abs() < FARTHEST && y.abs() < FARTHEST
+            })
+    }
+
+    /// El sello de la parte `i`.
+    pub fn stamp(&self, i: usize, r: &mut Raster) -> Option<Stamp> {
+        let (path, m) = &self.parts[i];
+        let still = |m: &Matrix| Matrix::new(m.a, m.b, m.c, m.d, 0.0, 0.0);
+        r.begin_stamp();
+        match &self.pen {
+            None => path.fill_into(&still(m), r),
+            Some((pen, to)) => {
+                let mut one = Path::new();
+                one.append(path, &still(m));
+                stroke_into(&one, pen, &still(to), r);
+            }
+        }
+        r.finish_stamp()
     }
 
     /// Adds an outline. `b` is a box that holds its points once `m` has taken them to the device.
@@ -85,8 +187,14 @@ impl Later {
         for (path, m) in &self.parts {
             match &self.pen {
                 None => path.fill_into(m, r),
-                Some(pen) => {
-                    let tint = stroke_into(path, pen, m, r);
+                Some((pen, to)) => {
+                    let tint = if *m == Matrix::IDENTITY {
+                        stroke_into(path, pen, to, r)
+                    } else {
+                        let mut one = Path::new();
+                        one.append(path, m);
+                        stroke_into(&one, pen, to, r)
+                    };
                     debug_assert!(tint == 1.0);
                 }
             }
@@ -208,6 +316,64 @@ mod tests {
         }
         // Every kind turns up.
         assert!(some > 2000 && none > 20 && whole > 100, "{some} shapes, {none} empty, {whole} in sight");
+    }
+
+    /// Unas letras puestas con sellos cubren lo mismo que hechas todas a la vez, rellenas o con
+    /// plumín, sueltas o encima unas de otras, y vistas de una vez o por franjas.
+    #[test]
+    fn los_sellos_cubren_lo_que_las_letras() {
+        use crate::raster::{Place, Scratch, stamped_rows};
+        let mut rng = Rng(0x5e11_0500_1234_4321);
+        let lim = IRect { x0: 0, y0: 0, x1: 200, y1: 120 };
+        let (mut r, mut other, mut ws) = (Raster::new(), Raster::new(), Scratch::default());
+        let (mut shared, mut lit) = (0, 0);
+        for case in 0..600 {
+            let letters: Vec<_> = (0..3).map(|_| Arc::new(blob(&mut rng, case % 3 != 0))).collect();
+            let to = if case % 2 == 0 { Matrix::IDENTITY } else { Matrix::new(1.5, 0.2, -0.1, 1.2, 3.0, 2.0) };
+            let s = 3.0 + rng.next() * 20.0;
+            let mut later = Later::new(lim, FillRule::NonZero);
+            for k in 0..1 + case % 7 {
+                let path = &letters[k % 3];
+                let m = Matrix::new(s, 0.0, 0.0, -s, 30.0 + rng.next() * 70.0, 35.0 + rng.next() * 25.0);
+                later.add(path.clone(), m, &m.then(&to).transform_rect(&path.bounds()));
+            }
+            if case % 2 == 1 {
+                later = Later::strokes(later, StrokeStyle { width: 0.3 + rng.next() * 3.0, ..StrokeStyle::default() }, to);
+            }
+            assert!(later.stamps(IRect { x0: -200, y0: -120, x1: 400, y1: 240 }), "{case}");
+            let mut pens = Vec::new();
+            let (mut forms, mut stamps, mut places) = (Vec::new(), Vec::new(), Vec::new());
+            for i in 0..later.parts().len() {
+                let f = later.form(i, &mut pens);
+                let id = forms.iter().position(|g| *g == f).unwrap_or_else(|| {
+                    forms.push(f);
+                    stamps.push(later.stamp(i, &mut other));
+                    forms.len() - 1
+                });
+                let (x, y) = later.origin(i);
+                places.push(Place::at(id as u32, x, y));
+            }
+            shared += places.len() - forms.len();
+            let whole = later.make(&mut r).unwrap();
+            let want = whole.rows(&mut Scratch::default(), lim.y0, lim.y1);
+            let boxes = places.iter().map(|p| p.bounds(stamps[p.stamp as usize].as_ref().unwrap()));
+            let clip = boxes.reduce(|a, b| IRect { x0: a.x0.min(b.x0), y0: a.y0.min(b.y0), x1: a.x1.max(b.x1), y1: a.y1.max(b.y1) }).unwrap();
+            let mut y = lim.y0;
+            while y < lim.y1 {
+                let end = (y + 1 + (rng.next() * 40.0) as i32).min(lim.y1);
+                stamped_rows(&stamps, &places, clip, &mut ws, y, end, |got| {
+                    for y in y..end {
+                        for x in lim.x0..lim.x1 {
+                            let (a, b) = (want.at(x, y), got.at(x, y));
+                            assert!((a - b).abs() < 2e-3, "{case}: {a} y {b} en {x}, {y}");
+                            lit += (a > 0.0) as usize;
+                        }
+                    }
+                });
+                y = end;
+            }
+        }
+        assert!(shared > 300 && lit > 100_000, "{shared} {lit}");
     }
 
     #[test]

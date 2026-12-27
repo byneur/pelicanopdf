@@ -103,7 +103,9 @@ struct Show {
     ctm: Matrix,
     reach: f64,
     /// Outlines to stroke, in user space.
-    outline_path: Path,
+    pens: Later,
+    /// How many points they have between them.
+    stroked: usize,
     /// There are glyphs to fill…
     filling: bool,
     /// … and these are their outlines.
@@ -113,7 +115,7 @@ struct Show {
 impl Show {
     /// About how many bytes the shapes of the outlines that wait to be painted will be.
     fn gathered(&self) -> usize {
-        self.later.bytes().saturating_add(self.outline_path.pts.len().saturating_mul(STROKED_POINT))
+        self.later.bytes().saturating_add(self.stroked.saturating_mul(STROKED_POINT))
     }
 }
 
@@ -474,7 +476,7 @@ impl<'a> Interp<'a> {
         } else {
             0.0
         };
-        Some(Show { ts, font, vertical, type3, lim, limf: lim.to_rect(), visible, fill, stroke, clip, ctm, reach, outline_path: Path::new(), filling: false, later: Later::new(lim, FillRule::NonZero) })
+        Some(Show { ts, font, vertical, type3, lim, limf: lim.to_rect(), visible, fill, stroke, clip, ctm, reach, pens: Later::new(lim, FillRule::NonZero), stroked: 0, filling: false, later: Later::new(lim, FillRule::NonZero) })
     }
 
     /// Text whose em is smaller than a pixel is laid as the ink of its glyphs: shows `bits` that
@@ -671,9 +673,12 @@ impl<'a> Interp<'a> {
     }
 
     fn paint_shown(&mut self, cx: Show) {
-        let stroke = !cx.outline_path.is_empty();
+        let stroke = !cx.pens.is_empty();
         // Letters filled and stroked are one object too, like a path.
         let how = if cx.filling && stroke { self.together(&cx.ctm) } else { Together::Apart };
+        let waits = how == Together::Apart && self.leaves_for_later(true);
+        // The outlines to stroke in one, for a stroke that is made now.
+        let whole = if stroke && !waits { cx.pens.joined() } else { Path::new() };
         let mut fill = None;
         if cx.filling {
             if how == Together::Apart && self.leaves_for_later(false) {
@@ -684,7 +689,7 @@ impl<'a> Interp<'a> {
                 fill = Some(self.letters());
             }
         }
-        let both = if how == Together::Group { self.begin_both(self.inked(&cx.outline_path, &cx.ctm, cx.lim)) } else { None };
+        let both = if how == Together::Group { self.begin_both(self.inked(&whole, &cx.ctm, cx.lim)) } else { None };
         let mut under = None;
         if let Some(cov) = fill {
             if how == Together::Under {
@@ -693,21 +698,21 @@ impl<'a> Interp<'a> {
                 self.paint(cov, false, 1.0);
             }
         }
-        if stroke && how == Together::Apart && self.leaves_for_later(true) {
+        if stroke && waits {
             let line = Self::line_for(&self.t.gs.line, &cx.ctm, self.os * self.dev).into_owned();
-            self.paint_later(Later::stroke(cx.lim, cx.outline_path, line, cx.ctm), true);
+            self.paint_later(Later::strokes(cx.pens, line, cx.ctm), true);
         } else if stroke {
             let lim = if both.is_some() { self.reach() } else { cx.lim };
-            let finest = self.dash_finest(&cx.outline_path, &cx.ctm, lim);
+            let finest = self.dash_finest(&whole, &cx.ctm, lim);
             let mut line = Self::line_for(&self.t.gs.line, &cx.ctm, self.os * self.dev);
             if finest > line.finest {
                 line.to_mut().finest = finest;
             }
-            let (cov, tint) = if dashes_many(&cx.outline_path, &line, &cx.ctm, lim) {
-                (Mask::Lone(stroke_parts(&cx.outline_path, &line, &cx.ctm, &mut self.raster, lim)), 1.0)
+            let (cov, tint) = if dashes_many(&whole, &line, &cx.ctm, lim) {
+                (Mask::Lone(stroke_parts(&whole, &line, &cx.ctm, &mut self.raster, lim)), 1.0)
             } else {
                 self.raster.begin(lim);
-                let tint = stroke_into(&cx.outline_path, &line, &cx.ctm, &mut self.raster);
+                let tint = stroke_into(&whole, &line, &cx.ctm, &mut self.raster);
                 (self.letters(), tint)
             };
             match under.take() {
@@ -792,7 +797,8 @@ impl<'a> Interp<'a> {
                             }
                         }
                         if stroke && b.expand(cx.reach).intersects(&cx.limf) {
-                            cx.outline_path.append(&outline, &user);
+                            cx.stroked += outline.pts.len();
+                            cx.pens.add(outline.clone(), user, &b);
                         }
                     }
                 }

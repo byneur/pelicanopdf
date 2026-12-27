@@ -159,6 +159,8 @@ pub struct Scratch {
     pub(super) dense: DenseScratch,
     /// The mask under construction.
     pub(super) out: Cov,
+    /// Los sellos que se barren, en su sitio.
+    pub(super) room: super::stamp::Room,
 }
 
 impl Scratch {

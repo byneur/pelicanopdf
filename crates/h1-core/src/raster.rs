@@ -24,6 +24,7 @@ mod area;
 mod bands;
 mod direct;
 mod small;
+mod stamp;
 mod sweep;
 
 #[cfg(test)]
@@ -31,6 +32,7 @@ mod reference;
 #[cfg(test)]
 mod tests;
 
+pub use stamp::{FARTHEST, Place, Stamp, stamped_rows};
 pub use sweep::Scratch;
 use sweep::{Chain, Ctx, REACH};
 

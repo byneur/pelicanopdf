@@ -17,7 +17,8 @@ use std::time::Instant;
 use h1_core::cov::Cov;
 use h1_core::geom::IRect;
 use h1_core::later::Later;
-use h1_core::raster::{Raster, Scratch, Shape};
+use h1_core::doc::IntMap;
+use h1_core::raster::{Place, Raster, Scratch, Shape, Stamp, stamped_rows};
 use h1_core::sys::{SharedMut, limit, pool};
 
 use crate::canvas::{Layer, Blend, Canvas, Chain, Clip, Coat, Paint, Shader, SoftMask, Source, dabs, dabs_in, fill_paper, rgb8};
@@ -149,10 +150,74 @@ enum Cmd {
     Area { clip: Clip, pen: Pen },
     /// A shape still to be made (see [`Tape::later`]). None is left when the bands are painted.
     Later { later: Box<Unripe>, clip: Clip, pen: Pen },
+    /// Letras hechas de sellos (véase [`Tape::ripen`]).
+    Word { word: Box<Word>, clip: Clip, pen: Pen },
     /// What is left of one that came to nothing: no band has it.
     Gone,
     Push { rect: IRect, isolated: bool, knockout: bool, track_alpha: bool },
     Pop { clip: Clip, alpha: f32, blend: Blend, smask: Option<Arc<SoftMask>> },
+}
+
+/// Unas letras que se pintan a la vez: qué sello es cada una y dónde cae.
+struct Word {
+    /// Los píxeles que tocan entre todas, y los que no pueden pasar.
+    bounds: IRect,
+    places: Vec<Place>,
+    /// Las que van juntas por tocar los mismos píxeles: sus cajas, y dónde acaba cada grupo.
+    knots: Vec<(IRect, u32)>,
+}
+
+impl Word {
+    /// Las letras `places`, dentro de `lim`; nada si no se ve ninguna.
+    fn of(mut places: Vec<Place>, stamps: &[Option<Stamp>], lim: IRect) -> Option<Word> {
+        let mut boxes: Vec<(IRect, Place)> = places.iter().filter_map(|p| Some((p.bounds(stamps[p.stamp as usize].as_ref()?), *p))).filter(|b| !b.0.intersect(&lim).is_empty()).collect();
+        let whole = |a: IRect, b: IRect| IRect { x0: a.x0.min(b.x0), y0: a.y0.min(b.y0), x1: a.x1.max(b.x1), y1: a.y1.max(b.y1) };
+        let all = boxes.iter().map(|b| b.0).reduce(whole)?;
+        // Una línea de letras se corta de lado a lado, y una columna de arriba abajo.
+        let along = all.width() >= all.height();
+        let ends = |r: &IRect| if along { (r.x0, r.x1) } else { (r.y0, r.y1) };
+        if !boxes.is_sorted_by_key(|b| ends(&b.0).0) {
+            boxes.sort_by_key(|b| ends(&b.0).0);
+        }
+        places.clear();
+        let mut knots: Vec<(IRect, u32)> = Vec::with_capacity(boxes.len());
+        for (r, p) in boxes {
+            places.push(p);
+            match knots.last_mut() {
+                Some(k) if ends(&r).0 < ends(&k.0).1 => *k = (whole(k.0, r), places.len() as u32),
+                _ => knots.push((r, places.len() as u32)),
+            }
+        }
+        Some(Word { bounds: all.intersect(&lim), places, knots })
+    }
+
+    /// Da a `with` lo que cubren las letras en las filas `y0..y1`, grupo a grupo.
+    fn rows(&self, stamps: &[Option<Stamp>], ws: &mut Scratch, y0: i32, y1: i32, mut with: impl FnMut(&Cov)) {
+        let mut from = 0;
+        for &(r, to) in &self.knots {
+            if r.y0 < y1 && r.y1 > y0 {
+                stamped_rows(stamps, &self.places[from as usize..to as usize], r, ws, y0, y1, &mut with);
+            }
+            from = to;
+        }
+    }
+}
+
+/// Lo que distingue a un sello de otro (véase [`Later::form`]).
+#[derive(PartialEq, Eq)]
+struct Form([u64; 6]);
+
+impl std::hash::Hash for Form {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        h.write_u64(self.0.iter().fold(0, |a: u64, v| (a.rotate_left(23) ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+    }
+}
+
+/// Lo que se decide de cada forma que se dejó para luego.
+enum Made {
+    Nothing,
+    Shape(Shape),
+    Word(Word),
 }
 
 /// A shape left for later, and what was counted for it when it was recorded.
@@ -174,6 +239,8 @@ pub struct Tape {
     cmds: Vec<Cmd>,
     /// The operations whose shape is still to be made, in order.
     laters: Vec<u32>,
+    /// Los sellos de los que están hechas las palabras.
+    stamps: Vec<Option<Stamp>>,
     /// Indices into `cmds` for every band, in order, and its runs of dabs (see `DABS`).
     bins: Vec<Vec<u32>>,
     /// The dabs of every band.
@@ -383,6 +450,7 @@ impl Tape {
             rows,
             cmds: Vec::new(),
             laters: Vec::new(),
+            stamps: Vec::new(),
             bins: (0..n).map(|_| Vec::new()).collect(),
             dabs: (0..n).map(|_| Vec::new()).collect(),
             stores: Vec::new(),
@@ -1022,12 +1090,71 @@ impl Tape {
         }
         let _p = h1_core::prof!("tape.ripen");
         let laters = std::mem::take(&mut self.laters);
-        let mut made: Vec<Option<Shape>> = Vec::new();
-        made.resize_with(laters.len(), || None);
+        // Qué sello es cada letra: la misma, del mismo tamaño y con el mismo plumín, es el mismo.
+        // De cada uno se guarda de quién sale la primera vez.
+        let first = self.stamps.len();
+        let mut makers: Vec<(u32, u32)> = Vec::new();
+        let mut ids: Vec<u32> = Vec::new();
+        // Dónde empiezan en `ids` las letras de cada una, si van con sellos.
+        let mut starts: Vec<Option<u32>> = Vec::with_capacity(laters.len());
+        if self.nested {
+            // Bajo un nido de recortes se va por muestras, y hacen falta las formas enteras.
+            starts.resize(laters.len(), None);
+        } else {
+            let mut known: IntMap<Form, u32> = IntMap::default();
+            let mut pens = Vec::new();
+            let room = IRect { x0: -self.w, y0: -self.h, x1: 2 * self.w, y1: 2 * self.h };
+            for (n, &k) in laters.iter().enumerate() {
+                let Cmd::Later { later, .. } = &self.cmds[k as usize] else { unreachable!() };
+                let l = &later.later;
+                if !l.stamps(room) {
+                    starts.push(None);
+                    continue;
+                }
+                starts.push(Some(ids.len() as u32));
+                for i in 0..l.parts().len() {
+                    let id = *known.entry(Form(l.form(i, &mut pens))).or_insert_with(|| {
+                        makers.push((n as u32, i as u32));
+                        (first + makers.len() - 1) as u32
+                    });
+                    ids.push(id);
+                }
+            }
+        }
+        let mut stamps = std::mem::take(&mut self.stamps);
+        stamps.resize_with(first + makers.len(), || None);
+        {
+            let shared = SharedMut::new(&mut stamps[first..]);
+            let me = &*self;
+            let (laters, makers) = (&laters[..], &makers[..]);
+            me.in_time(|| {
+                pool().run(makers.len().div_ceil(RIPEN), |j| {
+                    if me.out_of_time() {
+                        return;
+                    }
+                    let make = |raster: &mut Raster| {
+                        for i in j * RIPEN..((j + 1) * RIPEN).min(makers.len()) {
+                            let (n, part) = makers[i];
+                            if let Cmd::Later { later, .. } = &me.cmds[laters[n as usize] as usize] {
+                                // SAFETY: every `j` is handed out once, so nobody else writes these.
+                                unsafe { shared.get()[i] = later.later.stamp(part as usize, raster) };
+                            }
+                        }
+                    };
+                    WORK.with(|w| match w.try_borrow_mut() {
+                        Ok(mut w) => make(&mut w.raster),
+                        Err(_) => make(&mut Raster::new()),
+                    });
+                })
+            });
+        }
+        self.stamps = stamps;
+        let mut made: Vec<Made> = Vec::new();
+        made.resize_with(laters.len(), || Made::Nothing);
         {
             let shared = SharedMut::new(&mut made[..]);
             let me = &*self;
-            let laters = &laters[..];
+            let (laters, ids, starts) = (&laters[..], &ids[..], &starts[..]);
             me.in_time(|| {
                 pool().run(laters.len().div_ceil(RIPEN), |j| {
                     if me.out_of_time() {
@@ -1035,10 +1162,20 @@ impl Tape {
                     }
                     let make = |raster: &mut Raster| {
                         for i in j * RIPEN..((j + 1) * RIPEN).min(laters.len()) {
-                            if let Cmd::Later { later, .. } = &me.cmds[laters[i] as usize] {
-                                // SAFETY: every `j` is handed out once, so nobody else writes these.
-                                unsafe { shared.get()[i] = later.later.make(raster) };
-                            }
+                            let Cmd::Later { later, .. } = &me.cmds[laters[i] as usize] else { continue };
+                            let l = &later.later;
+                            let done = match starts[i] {
+                                None => l.make(raster).map(Made::Shape),
+                                Some(at) => {
+                                    let places = (0..l.parts().len()).map(|p| {
+                                        let (x, y) = l.origin(p);
+                                        Place::at(ids[at as usize + p], x, y)
+                                    });
+                                    Word::of(places.collect(), &me.stamps, l.lim()).map(Made::Word)
+                                }
+                            };
+                            // SAFETY: every `j` is handed out once, so nobody else writes these.
+                            unsafe { shared.get()[i] = done.unwrap_or(Made::Nothing) };
                         }
                     };
                     WORK.with(|w| match w.try_borrow_mut() {
@@ -1060,20 +1197,35 @@ impl Tape {
             let filed = ((told.y0.max(r.y0) / rows) as u32, ((told.y1.min(r.y1) - 1) / rows) as u32);
             // The bands it stays in: none so far.
             let mut stays = (1, 0);
-            if let Some(mut shape) = shape {
-                shape.lone = true;
-                let b = shape.bounds().intersect(&clip.rect);
+            let what = match shape {
+                Made::Nothing => None,
+                Made::Shape(ref shape) => Some((shape.bounds(), shape.bytes(), shape.bytes())),
+                Made::Word(ref word) => {
+                    // Lo que ocuparía cada letra por su cuenta, que es lo que cuesta barrerla.
+                    let toil = word.places.iter().filter_map(|p| self.stamps[p.stamp as usize].as_ref()).map(Stamp::bytes).sum();
+                    Some((word.bounds, size_of::<Word>() + size_of_val(&word.places[..]) + size_of_val(&word.knots[..]), toil))
+                }
+            };
+            if let Some((b, bytes, toil)) = what {
+                let b = b.intersect(&clip.rect);
                 debug_assert!(b.is_empty() || told.x0 <= b.x0 && told.y0 <= b.y0 && told.x1 >= b.x1 && told.y1 >= b.y1, "{b:?} is not within {told:?}");
                 if b.x0 < b.x1 {
                     // What `Tape::shape` counts.
                     let seen = b.intersect(&r);
                     let area = if seen.is_empty() { 0 } else { seen.width() as u64 * seen.height() as u64 };
-                    self.bytes += shape.bytes();
-                    self.work += 256 + area * if plain { 1 } else { 8 } + shape.bytes() as u64;
+                    self.bytes += bytes;
+                    self.work += 256 + area * if plain { 1 } else { 8 } + toil as u64;
                     let (y0, y1) = (b.y0.max(r.y0), b.y1.min(r.y1));
                     if y0 < y1 {
                         stays = (((y0 / rows) as u32).max(filed.0), (((y1 - 1) / rows) as u32).min(filed.1));
-                        self.cmds[k as usize] = Cmd::Shape { shape, clip, pen };
+                        self.cmds[k as usize] = match shape {
+                            Made::Shape(mut shape) => {
+                                shape.lone = true;
+                                Cmd::Shape { shape, clip, pen }
+                            }
+                            Made::Word(word) => Cmd::Word { word: Box::new(word), clip, pen },
+                            Made::Nothing => Cmd::Gone,
+                        };
                     }
                 }
             }
@@ -1176,6 +1328,7 @@ impl Tape {
                 Cmd::Shape { shape, clip, .. } if clip.is_nested() && shape.as_rect().is_some_and(|r| fills(&r, clip.rect.intersect(&band))) => break,
                 Cmd::Shape { clip, pen, .. } if at + n >= odd_seen && pen.alpha >= 1.0 && clip.mask.as_ref().is_some_and(|m| m.depth >= MARK_DEPTH) => break,
                 Cmd::Shape { shape, clip, pen } => (pen, shape.bounds().intersect(&clip.rect)),
+                Cmd::Word { word, clip, pen } => (pen, word.bounds.intersect(&clip.rect)),
                 Cmd::Area { clip, .. } if clip.is_nested() => break,
                 Cmd::Area { clip, pen } => (pen, clip.rect),
                 _ => break,
@@ -1764,7 +1917,7 @@ impl Tape {
         let white = |k: &&u32| {
             **k & DABS == 0
                 && match &self.cmds[**k as usize] {
-                    Cmd::Fill { pen, .. } | Cmd::Shape { pen, .. } | Cmd::Area { pen, .. } => pen.blend == Blend::Normal && matches!(pen.ink, Ink::Solid([1.0, 1.0, 1.0])),
+                    Cmd::Fill { pen, .. } | Cmd::Shape { pen, .. } | Cmd::Word { pen, .. } | Cmd::Area { pen, .. } => pen.blend == Blend::Normal && matches!(pen.ink, Ink::Solid([1.0, 1.0, 1.0])),
                     _ => false,
                 }
         };
@@ -1799,7 +1952,7 @@ impl Tape {
                     apart = apart.saturating_sub(1);
                     apart > 0 || *blend == Blend::Normal
                 }
-                Cmd::Fill { pen, .. } | Cmd::Shape { pen, .. } | Cmd::Area { pen, .. } => apart > 0 || pen.blend == Blend::Normal,
+                Cmd::Fill { pen, .. } | Cmd::Shape { pen, .. } | Cmd::Word { pen, .. } | Cmd::Area { pen, .. } => apart > 0 || pen.blend == Blend::Normal,
                 Cmd::Both { pens, .. } => apart > 0 || pens.iter().all(|p| p.blend == Blend::Normal),
                 Cmd::Later { .. } | Cmd::Gone => true,
             };
@@ -1936,6 +2089,7 @@ impl Tape {
                 _ if depth > 0 => continue,
                 Cmd::Fill { cov, clip, pen } => (cov.bounds().intersect(&clip.rect), plain(pen)),
                 Cmd::Shape { shape, clip, pen } => (shape.bounds().intersect(&clip.rect), plain(pen)),
+                Cmd::Word { word, clip, pen } => (word.bounds.intersect(&clip.rect), plain(pen)),
                 Cmd::Both { fill, stroke, clip, .. } => {
                     let (a, b) = (fill.bounds(), stroke.bounds());
                     let u = IRect { x0: a.x0.min(b.x0), y0: a.y0.min(b.y0), x1: a.x1.max(b.x1), y1: a.y1.max(b.y1) };
@@ -1998,12 +2152,16 @@ impl Tape {
             if self.over(&mut asked) {
                 break;
             }
-            let (Cmd::Fill { clip, pen, .. } | Cmd::Shape { clip, pen, .. }) = &self.cmds[k as usize] else { continue };
+            let (Cmd::Fill { clip, pen, .. } | Cmd::Shape { clip, pen, .. } | Cmd::Word { clip, pen, .. }) = &self.cmds[k as usize] else { continue };
             let Ink::Solid(rgb) = pen.ink else { continue };
             let r = band.intersect(&clip.rect);
             let through = clip.cov_in(r, band, raster, cw);
             match &self.cmds[k as usize] {
                 Cmd::Shape { shape, .. } => shape.with_rows(ws, r.y0, r.y1, |cov| fill_paper(dst, band, cov, clip.rect, through, rgb, pen.alpha)),
+                Cmd::Word { word, .. } => {
+                    let lim = word.bounds.intersect(&clip.rect);
+                    word.rows(&self.stamps, ws, r.y0, r.y1, |cov| fill_paper(dst, band, cov, lim, through, rgb, pen.alpha));
+                }
                 Cmd::Fill { cov, .. } => fill_paper(dst, band, cov, clip.rect, through, rgb, pen.alpha),
                 _ => {}
             }
@@ -2037,6 +2195,12 @@ impl Tape {
                             }
                         });
                     }
+                }
+                Cmd::Word { word, clip, pen } => {
+                    let r = canvas.rect().intersect(&clip.rect);
+                    let lim = word.bounds.intersect(&clip.rect);
+                    let c = clip.cov_in(r, whole, raster, cw);
+                    word.rows(&self.stamps, ws, r.y0, r.y1, |cov| canvas.fill_with_cov(cov, lim, c, &pen.paint()));
                 }
                 Cmd::Both { fill, stroke, clip, pens } => {
                     let r = canvas.rect().intersect(&clip.rect);
@@ -2125,6 +2289,7 @@ impl Tape {
         self.kept = kept;
         self.seams = seams;
         self.cmds.clear();
+        self.stamps.clear();
         for b in &mut self.bins {
             b.clear();
         }
@@ -2652,7 +2817,8 @@ mod tests {
         assert!(none == 0 && some > 400, "{some} left for later");
         assert!(made.rgb.iter().filter(|&&v| v < 250).count() > 50_000);
         assert!(made.rgb == left.rgb);
-        assert_eq!(made.work, left.work);
+        // Lo que cuesta se calcula por encima, y de unas letras hechas de sellos sale casi igual.
+        assert!(made.work.abs_diff(left.work) < made.work / 50, "{} {}", made.work, left.work);
     }
 
     /// A tape that is held tells what it has come to keep alive, each mask once and to whoever
