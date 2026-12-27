@@ -299,3 +299,36 @@ fn many_to_a_pixel() {
         assert!(p[0].abs_diff(191) <= 1 && p[1].abs_diff(217) <= 1, "{p:?}");
     }
 }
+
+/// Una figura de muchos puntos, y un trazo, dentro de una máscara tan grande que se pinta por
+/// bandas: lo que se deja para calcular después ha de estar hecho cuando se lee la máscara.
+#[test]
+fn what_a_large_mask_leaves_for_later_is_there() {
+    let ring: String = (0..400).map(|i| (i as f64 * std::f64::consts::TAU / 400.0).sin_cos()).enumerate().map(|(i, (s, c))| format!("{:.3} {:.3} {} ", 50.0 + 40.0 * c, 50.0 + 40.0 * s, if i == 0 { "m" } else { "l" })).collect();
+    for paint in ["h f", "h 30 w S"] {
+        let mask = format!("1 g 1 G {ring}{paint}");
+        let pdf = format!(
+            "%PDF-1.7
+1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj
+2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj
+3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]/Contents 4 0 R/Resources<</ExtGState<</M 5 0 R>>>>>>endobj
+4 0 obj<</Length 34>>stream
+/M gs 1 0 0 rg 0 0 100 100 re f   
+endstream endobj
+5 0 obj<</SMask<</S/Luminosity/G 6 0 R>>>>endobj
+6 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 100 100]/Group<</S/Transparency/CS/DeviceGray>>/Length {}>>stream
+{mask}
+endstream endobj
+trailer<</Root 1 0 R>>
+%%EOF",
+            mask.len(),
+        );
+        for side in [100, 400] {
+            let image = h1_render::Renderer::new(h1_core::doc::Document::from_bytes(pdf.clone().into_bytes()).unwrap()).render(0, side, None).unwrap();
+            let at = |x: usize, y: usize| &image.rgb[(y * image.width + x) * 3..][..3];
+            // Dentro del anillo, a la derecha; y en una esquina, fuera.
+            assert_eq!(at(image.width * 85 / 100, image.height / 2), [255, 0, 0], "{paint} {side}");
+            assert_eq!(at(2, 2), [255, 255, 255], "{paint} {side}");
+        }
+    }
+}

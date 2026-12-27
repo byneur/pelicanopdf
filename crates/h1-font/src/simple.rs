@@ -28,7 +28,14 @@ pub fn load(src: &Source, program: Option<&Program>, substitute: &Substitute) ->
     let mut out = Vec::with_capacity(256);
     if let Some(p) = program {
         let glyphs = embedded_glyphs(p, &encoding, src, to_unicode.as_ref());
+        let table = encoding.names(encoding.base.unwrap_or(Base::Standard));
         for (code, own) in (0..=255u8).zip(glyphs) {
+            // Un código que no es ningún carácter, y al que el documento da un ancho, enseña el
+            // glifo que la fuente guarda para lo que no está definido.
+            let given = || widths.values.get(usize::from(code)).copied().flatten().is_some_and(|w| w > 0.0);
+            let nameless = || table.get(usize::from(code)).is_none_or(|n| n.is_empty() || n == ".notdef");
+            let undefined = src.truetype && matches!(p.outlines, Outlines::Glyf) && code < 0x20;
+            let own = own.or_else(|| (undefined && encoding.present && nameless() && given()).then_some(0));
             let width = match widths.values.get(usize::from(code)).copied().flatten() {
                 Some(w) => w / 1000.0,
                 None if widths.present => missing.unwrap_or(0.0) / 1000.0,

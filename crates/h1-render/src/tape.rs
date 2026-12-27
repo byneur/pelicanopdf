@@ -2496,6 +2496,7 @@ impl Tape {
     pub fn finish_plane(mut self, ground: [f32; 4], f: impl Fn(&[f32; 4]) -> f32 + Sync) -> Vec<f32> {
         self.ground = Some(ground);
         self.settle();
+        self.ripen();
         if !self.kept.is_empty() {
             self.play();
         }
