@@ -26,6 +26,8 @@ const MOST_BYTES: usize = 32 << 20;
 pub(super) struct Seen {
     ctm: Matrix,
     clip: IRect,
+    /// Si el recorte es algo más que ese rectángulo; cómo, da igual.
+    masked: bool,
     page: (i32, i32),
     scale: [u64; 2],
     inherit: Inherit,
@@ -46,18 +48,19 @@ impl Interp<'_> {
     pub(super) fn draw_kept(&mut self, form: &Arc<Form>) -> bool {
         let gs = &self.t.gs;
         let fit = form.heavy.is_none() && form.content.len() >= LEAST;
-        if !fit || self.solving || gs.stroke_alpha != 1.0 || gs.blend != Blend::Normal || !gs.clip.is_rect() || self.hidden() {
+        if !fit || self.solving || gs.stroke_alpha != 1.0 || gs.blend != Blend::Normal || gs.clip.is_nested() || self.hidden() {
             return false;
         }
+        let masked = !gs.clip.is_rect();
         let (ctm, clip, scale) = (gs.ctm, self.reach(), [self.os.to_bits(), self.dev.to_bits()]);
         let inherit = Inherit::of(&self.t.gs, if form.resources.is_none() { self.res.clone() } else { None }, self.t.no_color);
         let Some(page) = self.t.canvas.tape().map(|t| t.size()) else { return false };
         let ways = self.cache.kept.entry(form.key).or_default();
-        let Some(at) = ways.iter().position(|w| w.ctm == ctm && w.clip == clip && w.page == page && w.scale == scale && w.inherit.same(&inherit)) else {
+        let Some(at) = ways.iter().position(|w| w.ctm == ctm && w.clip == clip && w.masked == masked && w.page == page && w.scale == scale && w.inherit.same(&inherit)) else {
             if ways.len() >= MOST_WAYS {
                 ways.remove(0);
             }
-            ways.push(Seen { ctm, clip, page, scale, inherit, done: Done::Once });
+            ways.push(Seen { ctm, clip, masked, page, scale, inherit, done: Done::Once });
             return false;
         };
         match &ways[at].done {
@@ -65,7 +68,7 @@ impl Interp<'_> {
             Done::Yes(s) => {
                 let s = s.clone();
                 if let Some(t) = self.t.canvas.tape() {
-                    t.repeat(&s);
+                    t.repeat(&s, &self.t.gs.clip);
                 }
                 return true;
             }
@@ -78,7 +81,7 @@ impl Interp<'_> {
         self.run_form(form);
         self.solving = false;
         let Some(mut side) = self.t.canvas.swap_tape(before) else { return true };
-        let solved = if self.stopped { None } else { side.solve(MOST_BYTES) };
+        let solved = if self.stopped { None } else { side.solve(MOST_BYTES, &self.t.gs.clip) };
         if let Some(t) = self.t.canvas.tape() {
             t.append(side);
         }

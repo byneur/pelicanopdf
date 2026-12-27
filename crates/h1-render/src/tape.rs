@@ -207,7 +207,9 @@ struct Kept {
 /// Lo que pinta un formulario, resuelto, para pintarlo otra vez igual en otra cinta de la misma
 /// medida: solo figuras de un color cada una.
 pub(crate) struct Solved {
-    list: Vec<(Arc<Kept>, Clip, [f32; 3], f32, Blend)>,
+    /// Cada figura, el rectángulo de su recorte, y si además lleva el de fuera del formulario; su
+    /// color, su opacidad y cómo se funde.
+    list: Vec<(Arc<Kept>, IRect, bool, [f32; 3], f32, Blend)>,
     bytes: usize,
 }
 
@@ -1172,13 +1174,17 @@ impl Tape {
     /// Lo que se ha apuntado en esta cinta, hecha con [`Tape::side`], si todo son figuras de un
     /// color que se pueden volver a pintar sin más; `None`, y la cinta sigue valiendo, si no, o si
     /// ocuparían más de `most` octetos.
-    pub(crate) fn solve(&mut self, most: usize) -> Option<Solved> {
+    ///
+    /// `outer` es el recorte bajo el que se ha pintado: lo que recorta es cosa de quien lo repite,
+    /// y ninguna figura puede llevar otro que no sea un rectángulo.
+    pub(crate) fn solve(&mut self, most: usize, outer: &Clip) -> Option<Solved> {
         let room = IRect { x0: -self.w, y0: -self.h, x1: 2 * self.w, y1: 2 * self.h };
         let marks = self.specks.bytes() > 0 || self.ahead_of_all.is_some() || !self.stores.is_empty() || self.dabs.iter().any(|d| !d.is_empty());
         if marks || self.nested || self.cmds.is_empty() {
             return None;
         }
-        let plain = |clip: &Clip, pen: &Pen| clip.is_rect() && matches!(pen.ink, Ink::Solid(_)) && pen.smask.is_none();
+        let theirs = |clip: &Clip| outer.mask.is_some() && outer.same(&Clip { rect: outer.rect, mask: clip.mask.clone() });
+        let plain = |clip: &Clip, pen: &Pen| (clip.is_rect() || theirs(clip)) && matches!(pen.ink, Ink::Solid(_)) && pen.smask.is_none();
         let ok = |c: &Cmd| match c {
             Cmd::Shape { clip, pen, .. } => plain(clip, pen),
             // Las letras van con los sellos de su cinta.
@@ -1213,16 +1219,18 @@ impl Tape {
                     Arc::new(Kept { shape, rows: self.rows, first, covs: (0..n).map(|_| OnceLock::new()).collect() })
                 }
             };
-            list.push((kept.clone(), clip.clone(), rgb, pen.alpha, pen.blend));
+            list.push((kept.clone(), clip.rect, !clip.is_rect(), rgb, pen.alpha, pen.blend));
             *c = Cmd::Shape { shape: Held::Kept(kept), clip, pen };
         }
         Some(Solved { list, bytes })
     }
 
     /// Apunta otra vez lo de un formulario resuelto.
-    pub(crate) fn repeat(&mut self, s: &Solved) {
-        for (kept, clip, rgb, alpha, blend) in &s.list {
-            self.held_shape(Held::Kept(kept.clone()), clip, &Paint { src: Source::Solid(*rgb), alpha: *alpha, blend: *blend, smask: None });
+    /// `outer`, el recorte de ahora, tan ancho como el de entonces.
+    pub(crate) fn repeat(&mut self, s: &Solved, outer: &Clip) {
+        for (kept, rect, masked, rgb, alpha, blend) in &s.list {
+            let clip = Clip { rect: *rect, mask: if *masked { outer.mask.clone() } else { None } };
+            self.held_shape(Held::Kept(kept.clone()), &clip, &Paint { src: Source::Solid(*rgb), alpha: *alpha, blend: *blend, smask: None });
         }
     }
 

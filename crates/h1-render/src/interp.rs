@@ -1422,13 +1422,20 @@ impl<'a> Interp<'a> {
     /// Deja para luego, y entre todos los hilos, el relleno del camino si tiene bastante de lo que
     /// hacer. Dice si lo ha hecho. `again`: el camino se usa aún después.
     fn fill_later(&mut self, rule: FillRule, lim: IRect, again: bool) -> bool {
-        // Bajo un recorte que no es un rectángulo hay que ver antes si lo tapa todo.
-        if self.t.path.pts.len() < WORTH_LATER || !self.t.gs.clip.is_rect() || !self.leaves_for_later(false) {
+        if self.t.path.pts.len() < WORTH_LATER || !self.leaves_for_later(false) || self.covers_clip(&self.t.path, rule, lim) {
             return false;
         }
         let path = if again || self.t.pending_clip.is_some() { self.t.path.clone() } else { std::mem::take(&mut self.t.path) };
         self.paint_later(h1_core::later::Later::fill(lim, path, rule, self.t.gs.ctm), false);
         true
+    }
+
+    /// Si `path` relleno tapa todo lo que deja ver un recorte que no es un rectángulo.
+    fn covers_clip(&self, path: &Path, rule: FillRule, lim: IRect) -> bool {
+        !self.t.gs.clip.is_rect() && {
+            let within = Rect::new(lim.x0 as f64 + 2e-7, lim.y0 as f64 + 2e-7, lim.x1 as f64 - 2e-7, lim.y1 as f64 - 2e-7);
+            path.covers(&self.t.gs.ctm, rule, &within)
+        }
     }
 
     /// Lo mismo que [`Interp::fill_later`] con el trazo, que cuesta mucho más.
@@ -1451,10 +1458,7 @@ impl<'a> Interp<'a> {
     /// the rectangle of the clip.
     pub(crate) fn fill_cover(&mut self, path: &Path, rule: FillRule, lim: IRect, alone: bool) -> Option<Mask> {
         let ctm = self.t.gs.ctm;
-        let full = alone && !self.t.gs.clip.is_rect() && {
-            let within = Rect::new(lim.x0 as f64 + 2e-7, lim.y0 as f64 + 2e-7, lim.x1 as f64 - 2e-7, lim.y1 as f64 - 2e-7);
-            path.covers(&ctm, rule, &within)
-        };
+        let full = alone && self.covers_clip(path, rule, lim);
         if full && self.t.gs.clip.is_nested() {
             let _p = h1_core::prof!("fill.paint");
             self.paint_clip(lim);
