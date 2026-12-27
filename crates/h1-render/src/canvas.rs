@@ -993,7 +993,7 @@ impl Canvas {
         if let Some(sh) = each
             && behind.is_none()
             && watch.is_none()
-            && rows_abreast(layer, lim, y0..y1, cov, clip_cov, sh, p.alpha)
+            && rows_abreast(layer, lim, y0..y1, cov, clip_cov, sh, p.alpha, false)
         {
             return;
         }
@@ -1072,6 +1072,9 @@ impl Canvas {
         let top = self.top();
         let rgb = match p.src {
             Source::Solid(c) if plain && p.alpha > 0.0 && !top.knockout && top.ga.is_none() => c,
+            Source::Shader(sh) if plain && p.alpha > 0.0 && !top.knockout && top.ga.is_none() && self.behind.is_none() => {
+                return self.shade_beside(cov, clip_rect, clip_cov, &**sh, p.alpha, seams, bounds);
+            }
             _ => return self.fill_with_cov(cov, clip_rect, clip_cov, p),
         };
         let Canvas { layers, probe, behind, .. } = self;
@@ -1126,6 +1129,61 @@ impl Canvas {
                     }
                     let (a, b) = ((a.max(cx0) - cx0) as usize, (b.min(cx1) - cx0) as usize);
                     Probe::lay::<true>(probe.as_deref_mut(), seams, &e, a, b, &mut px[a * 4..b * 4], false);
+                }
+            };
+            let runs = cov.row(y);
+            match clip_cov {
+                None => runs.iter().for_each(|r| emit(r.x0, r.x1, cov.span(r))),
+                Some(c) if !runs.is_empty() && !c.row(y).is_empty() => Cov::intersect_row(cov, runs, c, c.row(y), &mut tmp, &mut emit),
+                Some(_) => {}
+            }
+        }
+    }
+
+    /// [`Canvas::fill_beside`] con un color en cada píxel: dos patrones o dos degradados que se tocan
+    /// comparten borde igual que dos colores.
+    #[allow(clippy::too_many_arguments)]
+    fn shade_beside(&mut self, cov: &Cov, clip_rect: IRect, clip_cov: Option<&Cov>, sh: &dyn Shader, alpha: f32, seams: &mut Seams, bounds: IRect) {
+        let Canvas { layers, scratch, probe, .. } = self;
+        let layer = layers.last_mut().unwrap();
+        let lim = layer.rect.intersect(&clip_rect);
+        let ys = cov.y0.max(lim.y0)..cov.y1().min(lim.y1);
+        let mut watch = if alpha >= 0.1 { probe.as_mut() } else { None };
+        // Lo de dentro, si es mucho, entre todos los hilos; los bordes, después y por orden.
+        let inside = watch.is_none() && rows_abreast(layer, lim, ys.clone(), cov, clip_cov, sh, alpha, true);
+        let coat = seams.coat_of_many(alpha);
+        let mut tmp: Vec<f32> = Vec::new();
+        for y in ys.clone() {
+            let mut probe = if watched(y) { watch.as_deref_mut() } else { None };
+            let coat = coat.on(y, bounds);
+            let mut whole = i32::MIN;
+            let mut emit = |x0: i32, x1: i32, s: Span<'_>| {
+                let (cx0, cx1) = (x0.max(lim.x0), x1.min(lim.x1));
+                if cx0 >= cx1 {
+                    return;
+                }
+                let Span::Aa(v) = s else {
+                    whole = cx1;
+                    if let Some(pr) = &mut probe {
+                        pr.note(y, cx0, cx1, &s, false);
+                    }
+                    if !inside {
+                        span_shader_normal(layer, scratch, y, cx0, cx1, s, sh, alpha, ys.end);
+                    }
+                    return;
+                };
+                let v = &v[(cx0 - x0) as usize..(cx1 - x0) as usize];
+                if let Some(pr) = &mut probe {
+                    pr.note(y, cx0, cx1, &Span::Aa(v), false);
+                }
+                let before = if whole == cx0 { Some(1.0) } else { (cx0 > lim.x0).then_some(0.0) };
+                let e = Edge { y, x0: cx0, cov: v, before, coat };
+                let px = layer.span(cx0, y, v.len());
+                if !sh.show(y, cx0, v.len(), ys.end, &mut |src| seams.lay_each(&e, px, src, |_, _, _| {})) {
+                    scratch.src.clear();
+                    scratch.src.resize(v.len() * 4, 0.0);
+                    sh.row(y, cx0, &mut scratch.src);
+                    seams.lay_each(&e, px, &scratch.src, |_, _, _| {});
                 }
             };
             let runs = cov.row(y);
@@ -1556,8 +1614,8 @@ fn put_opaque(dst: &mut [f32], sh: &dyn Shader, y: i32, x0: i32, until: i32, alp
 
 /// Rows `ys` of a fill with a colour for each pixel, shared out among the threads, each row left
 /// as [`span_shader_normal`] leaves it. Says whether it painted them: it does not where they are
-/// too few for the sharing to save anything.
-fn rows_abreast(layer: &mut Layer, lim: IRect, ys: std::ops::Range<i32>, cov: &Cov, clip_cov: Option<&Cov>, sh: &dyn Shader, alpha: f32) -> bool {
+/// too few for the sharing to save anything. Con `solid_only`, sin los bordes.
+fn rows_abreast(layer: &mut Layer, lim: IRect, ys: std::ops::Range<i32>, cov: &Cov, clip_cov: Option<&Cov>, sh: &dyn Shader, alpha: f32, solid_only: bool) -> bool {
     let wide = lim.width().max(1) as usize;
     let most = (BAND_VALUES as usize / (4 * wide)).max(1);
     let parts = ((ys.end - ys.start).max(0) as usize).div_ceil(most);
@@ -1580,7 +1638,7 @@ fn rows_abreast(layer: &mut Layer, lim: IRect, ys: std::ops::Range<i32>, cov: &C
             }
             let mut emit = |x0: i32, x1: i32, s: Span<'_>| {
                 let (cx0, cx1) = (x0.max(lim.x0), x1.min(lim.x1));
-                if cx0 >= cx1 {
+                if cx0 >= cx1 || solid_only && matches!(s, Span::Aa(_)) {
                     return;
                 }
                 let s = match s {

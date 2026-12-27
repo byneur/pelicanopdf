@@ -12,6 +12,10 @@ use crate::stroke::{Side, StrokeStyle, reach, stroke_into, swell_into};
 /// Pixels added around the box of the outlines for [`Later::bounds`]: the points of a curve are
 /// worked out from those of its box, and may come out a hair beyond them.
 const SLACK: f64 = 2.0;
+/// Lo que puede salirse una curva de la caja de sus puntos al echar las cuentas, y mucho más.
+const HAIR: f64 = 1.0 / 64.0;
+/// Las letras que se juntan como mucho (véase [`Later::join`]): entre los hilos se reparten líneas.
+const MOST_JOINED: usize = 128;
 
 /// Outlines to fill as one shape, each with the matrix that takes it to the device.
 pub struct Later {
@@ -61,6 +65,7 @@ impl Later {
         let known = [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite());
         let b = if known { b } else { Rect::new(lim.x0 as f64, lim.y0 as f64, lim.x1 as f64, lim.y1 as f64) };
         let mut later = Later::new(lim, FillRule::NonZero);
+        later.lone = false;
         later.pen = Some((style, m));
         later.add(Arc::new(path), Matrix::IDENTITY, &b);
         // Tiene dos lados.
@@ -193,6 +198,26 @@ impl Later {
         let pieces = 1.0 + 0.5 * if size > 0.0 { size.min(4096.0).sqrt() } else { 0.0 };
         self.bytes = self.bytes.saturating_add((path.pts.len() as f64 * 24.0 * pieces) as usize);
         self.parts.push((path, m));
+    }
+
+    /// Añade a estas letras las de `more`, si pintarlas a la vez da lo mismo que unas detrás de
+    /// otras: si van en la misma línea y no comparten ni un píxel. Si no, las devuelve.
+    pub fn join(&mut self, mut more: Later) -> Result<(), Later> {
+        let plain = |l: &Later| l.pen.is_none() && l.sides.is_empty() && l.lone && l.rule == FillRule::NonZero;
+        let (a, b) = (self.hull, more.hull);
+        let apart = |left: f64, right: f64| (left + HAIR).ceil() <= (right - HAIR).floor();
+        if !plain(self)
+            || !plain(&more)
+            || self.lim != more.lim
+            || self.parts.len() + more.parts.len() > MOST_JOINED
+            || !(apart(a[2], b[0]) || apart(b[2], a[0]))
+        {
+            return Err(more);
+        }
+        self.hull = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
+        self.bytes = self.bytes.saturating_add(more.bytes);
+        self.parts.append(&mut more.parts);
+        Ok(())
     }
 
     pub fn is_empty(&self) -> bool {

@@ -4,6 +4,7 @@ use crate::cmap::Ordering;
 use crate::faces::{Family, SystemFont};
 use crate::program::{Bytes, Program};
 use std::collections::HashMap;
+use h1_core::sys::FileData;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
@@ -175,7 +176,10 @@ fn read(path: &Path) -> Option<&'static [u8]> {
         if std::fs::metadata(path).ok()?.len() > MAX_FILE {
             return None;
         }
-        Some(Box::leak(std::fs::read(path).ok()?.into_boxed_slice()))
+        // Sin leerlo de una vez: los de Asia oriental son de muchos megas, y de ellos hacen falta
+        // unos pocos glifos.
+        let data: &'static FileData = Box::leak(Box::new(FileData::open(path).ok()?));
+        Some(&**data)
     })
 }
 
@@ -392,7 +396,7 @@ fn scan(roots: Vec<PathBuf>) -> Index {
                     map.entry(plain(stem)).or_insert_with(|| path.clone());
                 }
                 found.names.entry(name).or_insert(path);
-            } else if depth < MAX_DEPTH && path.is_dir() {
+            } else if depth < MAX_DEPTH && e.file_type().is_ok_and(|t| t.is_dir() || t.is_symlink() && path.is_dir()) {
                 stack.push((path, depth + 1));
             }
         }

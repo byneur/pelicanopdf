@@ -201,12 +201,17 @@ pub fn sans_outline(u: u32) -> Option<Path> {
     })
 }
 
+/// Los únicos caracteres que las fuentes incluidas tienen solo por el nombre del glifo: preparar la
+/// tabla de los nombres para enterarse de que no hay más cuesta más que leer muchas páginas.
+const ONLY_NAMED: [u32; 2] = [0x2206, 0xf6d6];
+
 /// Looks a character (or an equivalent one) up in one face.
 pub fn find_in(slot: Slot, u: u32) -> Option<u32> {
     let f = face(slot)?;
+    let ours = built_in_index(slot).is_some() && !(FIRST_SYSTEM..FIRST_WIDE).contains(&slot);
     std::iter::once(&u)
         .chain(names::alternates(u))
-        .find_map(|u| f.glyph_by_unicode(*u))
+        .find_map(|u| if ours && !ONLY_NAMED.contains(u) { f.glyph_in_cmap(*u) } else { f.glyph_by_unicode(*u) })
         .map(|g| handle(slot, g))
 }
 
@@ -296,5 +301,18 @@ mod tests {
         assert!(find(slot, None, 0xf8e8).is_some());
         assert_eq!(find(slot, None, 0x07), None);
         assert_eq!(find(slot, None, 0xe123), None);
+    }
+
+    /// Lo que dan de más los nombres de los glifos de las fuentes incluidas es lo que se dice, y
+    /// ninguna tiene nada de las escrituras de Asia oriental.
+    #[test]
+    fn the_names_of_built_in_glyphs_add_little() {
+        for slot in (FIRST_BUILT_IN..FIRST_BUILT_IN + 12).chain(FIRST_WIDE..FIRST_WIDE + 12) {
+            let f = face(slot).unwrap();
+            for u in 0x20..0x30000 {
+                let (all, quick) = (f.glyph_by_unicode(u), f.glyph_in_cmap(u));
+                assert!(all == quick || ONLY_NAMED.contains(&u), "{slot} {u:x}");
+            }
+        }
     }
 }

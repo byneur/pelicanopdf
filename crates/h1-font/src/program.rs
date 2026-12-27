@@ -75,6 +75,8 @@ pub enum Hint {
 pub struct Program {
     pub sfnt: Option<Sfnt>,
     pub outlines: Outlines,
+    /// Cuántos glifos tiene: se pregunta con cada cadena que se enseña.
+    glyphs: OnceLock<u32>,
     by_unicode: OnceLock<HashMap<u32, u32>>,
 }
 
@@ -102,7 +104,7 @@ impl Program {
     }
 
     fn new(sfnt: Option<Sfnt>, outlines: Outlines) -> Option<Program> {
-        let p = Program { sfnt, outlines, by_unicode: OnceLock::new() };
+        let p = Program { sfnt, outlines, glyphs: OnceLock::new(), by_unicode: OnceLock::new() };
         (p.num_glyphs() > 0).then_some(p)
     }
 
@@ -143,6 +145,10 @@ impl Program {
     }
 
     pub fn num_glyphs(&self) -> u32 {
+        *self.glyphs.get_or_init(|| self.count_glyphs())
+    }
+
+    fn count_glyphs(&self) -> u32 {
         let n = match &self.outlines {
             Outlines::Glyf => self.sfnt.as_ref().and_then(|s| s.with(|f| u32::from(f.num_glyphs()))).unwrap_or(0),
             Outlines::Cff(c) => c.num_glyphs(),
@@ -208,12 +214,15 @@ impl Program {
         self.sfnt.as_ref().and_then(|s| s.with(|f| f.cmap_subtables().iter().any(is_unicode_cmap))).unwrap_or(false)
     }
 
+    /// Glyph of a character through the cmap alone.
+    pub fn glyph_in_cmap(&self, u: u32) -> Option<u32> {
+        self.sfnt.as_ref()?.with(|f| f.glyph_for_unicode(u)).flatten().map(u32::from)
+    }
+
     /// Glyph of a character through the cmap or, for Type 1 and CFF, through the glyph names.
     pub fn glyph_by_unicode(&self, u: u32) -> Option<u32> {
-        if let Some(s) = &self.sfnt
-            && let Some(g) = s.with(|f| f.glyph_for_unicode(u)).flatten()
-        {
-            return Some(u32::from(g));
+        if let Some(g) = self.glyph_in_cmap(u) {
+            return Some(g);
         }
         if self.is_truetype() || self.is_cid_keyed() {
             return None;

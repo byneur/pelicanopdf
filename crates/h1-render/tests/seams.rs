@@ -94,3 +94,37 @@ fn borders_under_many_coats_are_the_same() {
         assert_eq!([at(30, y), at(49, y), at(50, y), at(51, y)], [[255, 0, 0], [255, 0, 0], [64, 0, 191], [0, 0, 255]]);
     }
 }
+
+/// Lo que sale de `content` con un patrón de mosaico oscuro, `/T`, y un degradado oscuro, `/S`.
+fn patterned(content: &str) -> Vec<u8> {
+    let pdf = format!(
+        "%PDF-1.7
+1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj
+2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj
+3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]/Contents 4 0 R/Resources<</Pattern<</T 5 0 R/S 6 0 R>>>>>>endobj
+4 0 obj<</Length {}>>stream
+{content}
+endstream endobj
+5 0 obj<</PatternType 1/PaintType 1/TilingType 1/BBox[0 0 7 7]/XStep 7/YStep 7/Resources<<>>/Length 48>>stream
+0.1 g 0 0 7 7 re f 0.2 0 0 rg 2 2 3 3 re f     
+endstream endobj
+6 0 obj<</PatternType 2/Shading<</ShadingType 2/ColorSpace/DeviceRGB/Coords[0 0 100 100]/Extend[true true]/Function<</FunctionType 2/Domain[0 1]/C0[0 0 0.2]/C1[0 0.2 0]/N 1>>>>>>endobj
+trailer<</Root 1 0 R>>
+%%EOF",
+        content.len(),
+    );
+    Renderer::new(Document::from_bytes(pdf.into_bytes()).unwrap()).render(0, 200, None).unwrap().rgb
+}
+
+/// Dos patrones, dos degradados, o un patrón y un color que se tocan no dejan ver el papel: comparten
+/// borde igual que dos colores.
+#[test]
+fn nothing_shows_between_touching_patterns() {
+    let left = "-9 -9 m 40 -9 l 61.3 109 l -9 109 l h f";
+    let right = "109 -9 m 40 -9 l 61.3 109 l 109 109 l h f";
+    for (a, b) in [("/Pattern cs /T scn", "/Pattern cs /T scn"), ("/Pattern cs /S scn", "/Pattern cs /S scn"), ("/Pattern cs /T scn", "0.1 g"), ("0.1 g", "/Pattern cs /S scn")] {
+        let rgb = patterned(&format!("{a} {left} {b} {right}"));
+        let lightest = *rgb.iter().max().unwrap();
+        assert!(lightest <= 56, "{a} | {b}: {lightest}");
+    }
+}

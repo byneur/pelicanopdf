@@ -52,6 +52,8 @@ pub(crate) struct Seams {
     marks: Vec<Mark>,
     /// Colour and opacity of the paints that have left a mark.
     pens: Vec<[f32; 4]>,
+    /// El color y la opacidad en cada píxel de los bordes de lo que no es de un solo color.
+    hues: Vec<[f32; 4]>,
 }
 
 /// An edge being laid: a stretch of a row that a shape covers in part.
@@ -90,6 +92,9 @@ impl Coat {
     }
 }
 
+/// La pluma de los bordes de un color distinto en cada píxel, que se guarda en [`Seams::hues`].
+const MANY: u16 = u16::MAX;
+
 /// Something that tells a pixel from what it was before more paint fell on it.
 #[inline(always)]
 fn sum(p: &[f32]) -> u16 {
@@ -121,7 +126,7 @@ impl Seams {
         if self.marks.len() < n {
             self.marks.resize(n, Mark::default());
         }
-        if self.pens.len() > u16::MAX as usize {
+        if self.pens.len() >= MANY as usize {
             self.renew();
         }
         let new = [rgb[0], rgb[1], rgb[2], alpha];
@@ -131,10 +136,34 @@ impl Seams {
         Coat { rgb, alpha, pen: (self.pens.len() - 1) as u16, level: 0 }
     }
 
+    /// Lo mismo para una forma con un color en cada píxel, los que se dan a [`Seams::lay_each`].
+    pub fn coat_of_many(&mut self, alpha: f32) -> Coat {
+        let n = self.w * self.rect.height().max(0) as usize;
+        if self.marks.len() < n {
+            self.marks.resize(n, Mark::default());
+        }
+        if self.hues.len() < n {
+            // Recién pedida y a cero: solo se tocan las páginas que lleven bordes.
+            self.hues = vec![[0.0; 4]; n];
+        }
+        Coat { rgb: [0.0; 3], alpha, pen: MANY, level: 0 }
+    }
+
     /// Lays the pixels `from..to` of an edge on `px`, premultiplied RGBA: over what they hold or, if
     /// `BEHIND`, behind it. `watch` is told of each: its coverage and, if it closed a border, whether
     /// the coats on both sides are alike.
-    pub fn lay<const BEHIND: bool>(&mut self, e: &Edge<'_>, from: usize, to: usize, px: &mut [f32], mut watch: impl FnMut(usize, f32, Option<bool>)) {
+    #[inline]
+    pub fn lay<const BEHIND: bool>(&mut self, e: &Edge<'_>, from: usize, to: usize, px: &mut [f32], watch: impl FnMut(usize, f32, Option<bool>)) {
+        self.lay_of::<BEHIND, false>(e, from, to, px, &[], watch);
+    }
+
+    /// [`Seams::lay`] del borde entero, con el color de cada píxel en `hues`, sin premultiplicar.
+    pub fn lay_each(&mut self, e: &Edge<'_>, px: &mut [f32], hues: &[f32], watch: impl FnMut(usize, f32, Option<bool>)) {
+        self.lay_of::<false, true>(e, 0, e.cov.len(), px, hues, watch);
+    }
+
+    #[inline(always)]
+    fn lay_of<const BEHIND: bool, const EACH: bool>(&mut self, e: &Edge<'_>, from: usize, to: usize, px: &mut [f32], hues: &[f32], mut watch: impl FnMut(usize, f32, Option<bool>)) {
         let row = (e.y - self.rect.y0) as usize * self.w + (e.x0 - self.rect.x0) as usize;
         let Coat { rgb, alpha, pen, level } = e.coat;
         let src = [rgb[0], rgb[1], rgb[2], 1.0];
@@ -154,8 +183,14 @@ impl Seams {
                 LEFT
             };
             let part = (c * WHOLE as f32) as u16;
+            let (rgb, alpha, src) = if EACH {
+                let h = &hues[i * 4..i * 4 + 4];
+                ([h[0], h[1], h[2]], h[3] * alpha, [h[0], h[1], h[2], 1.0])
+            } else {
+                (rgb, alpha, src)
+            };
             if (m.stamp ^ stamp ^ side == FACING) && (m.cov as u32 + part as u32).abs_diff(WHOLE) < SLACK && m.sum == sum(p) {
-                let old = self.pens[m.pen as usize];
+                let old = if m.pen == MANY { self.hues[row + from + i] } else { self.pens[m.pen as usize] };
                 let alike = close::<BEHIND>(p, old, m.cov as f32 / WHOLE as f32, [rgb[0], rgb[1], rgb[2], alpha]);
                 m.stamp = 0;
                 watch(i, c, Some(alike));
@@ -169,6 +204,9 @@ impl Seams {
             }
             if c < 1.0 {
                 *m = Mark { stamp: stamp | side, pen, cov: part, sum: sum(p) };
+                if EACH {
+                    self.hues[row + from + i] = [rgb[0], rgb[1], rgb[2], alpha];
+                }
             }
             watch(i, c, None);
         }

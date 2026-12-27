@@ -1100,6 +1100,10 @@ impl Tape {
             Self::warn(p);
         }
         let bytes = later.bytes();
+        let later = match self.beside_last(later, b, clip, p) {
+            Ok(()) => return self.ahead(),
+            Err(later) => later,
+        };
         let before = self.work;
         self.bytes += bytes;
         self.effort(b, Some(p), bytes);
@@ -1113,6 +1117,45 @@ impl Tape {
             self.hold_paint(p);
         }
         self.ahead();
+    }
+
+    /// Pone las letras `later`, que tocan `b`, con las que se acaban de apuntar, si son de la misma
+    /// línea y se pintan igual: hay documentos que enseñan cada letra con su orden, y apuntar una
+    /// a una es lo que más tarda. Si no puede ser, las devuelve.
+    fn beside_last(&mut self, later: Later, b: IRect, clip: &Clip, p: &Paint<'_>) -> Result<(), Later> {
+        let Source::Solid(rgb) = p.src else { return Err(later) };
+        let last = self.cmds.len().wrapping_sub(1) as u32;
+        if self.laters.last() != Some(&last) || !self.specks.is_empty() {
+            return Err(later);
+        }
+        let r = self.rect();
+        let Some(Cmd::Later { later: known, clip: c, pen }) = self.cmds.last_mut() else { return Err(later) };
+        let same = |a: Option<usize>, b: Option<usize>| a == b;
+        let alike = matches!(pen.ink, Ink::Solid(k) if k == rgb)
+            && pen.alpha == p.alpha
+            && pen.blend == p.blend
+            && same(pen.smask.as_ref().map(|m| Arc::as_ptr(m) as usize), p.smask.map(|m| Arc::as_ptr(m) as usize))
+            && c.rect == clip.rect
+            && same(c.mask.as_ref().map(|m| Arc::as_ptr(m) as usize), clip.mask.as_ref().map(|m| Arc::as_ptr(m) as usize))
+            && known.rect == r;
+        if !alike {
+            return Err(later);
+        }
+        // Solo en las franjas donde ya están, y si nada ha venido después en ellas.
+        let band = |b: IRect| ((b.y0.max(r.y0) / self.rows) as usize, ((b.y1.min(r.y1) - 1) / self.rows) as usize);
+        let (new, old) = (band(b), band(known.later.bounds().intersect(&c.rect)));
+        if new.0 < old.0 || new.1 > old.1 || (old.0..=old.1).any(|k| self.bins[k].last() != Some(&last)) {
+            return Err(later);
+        }
+        let bytes = later.bytes();
+        known.later.join(later)?;
+        let area = b.intersect(&r);
+        let work = area.width().max(0) as u64 * area.height().max(0) as u64 * if known.plain { 1 } else { 8 } + bytes as u64;
+        known.work += work;
+        known.bytes += bytes;
+        self.work += work;
+        self.bytes += bytes;
+        Ok(())
     }
 
     /// [`Tape::later`] with the shape made here and now.

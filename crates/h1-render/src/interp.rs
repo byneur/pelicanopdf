@@ -1363,7 +1363,9 @@ impl<'a> Interp<'a> {
                     }
                 }
             }
-            if stroke && !(fill.is_none() && self.path_dot()) && !self.stroke_misses(lim) && !self.stroke_hair(lim) {
+            if stroke && !(fill.is_none() && self.path_dot()) && !self.stroke_misses(lim) && !self.stroke_hair(lim)
+                && !(under.is_none() && how != Together::Under && self.stroke_apart(lim))
+            {
                 let mut finest = FINEST_DASHES;
                 if !self.t.gs.line.dash.is_empty() {
                     self.clock();
@@ -1426,6 +1428,18 @@ impl<'a> Interp<'a> {
         }
         let path = if again || self.t.pending_clip.is_some() { self.t.path.clone() } else { std::mem::take(&mut self.t.path) };
         self.paint_later(h1_core::later::Later::fill(lim, path, rule, self.t.gs.ctm), false);
+        true
+    }
+
+    /// Lo mismo que [`Interp::fill_later`] con el trazo, que cuesta mucho más.
+    fn stroke_apart(&mut self, lim: IRect) -> bool {
+        if self.t.path.pts.len() < WORTH_LATER / 2 || !self.leaves_for_later(true) {
+            return false;
+        }
+        let path = if self.t.pending_clip.is_some() { self.t.path.clone() } else { std::mem::take(&mut self.t.path) };
+        let ctm = self.t.gs.ctm;
+        let line = Self::line_for(&self.t.gs.line, &ctm, self.os * self.dev).into_owned();
+        self.paint_later(h1_core::later::Later::stroke(lim, path, line, ctm), true);
         true
     }
 
