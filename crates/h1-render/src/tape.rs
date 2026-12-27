@@ -20,7 +20,7 @@ use h1_core::later::Later;
 use h1_core::raster::{Raster, Scratch, Shape};
 use h1_core::sys::{SharedMut, limit, pool};
 
-use crate::canvas::{Layer, Blend, Canvas, Chain, Clip, Coat, Paint, Shader, SoftMask, Source, dabs, dabs_in, rgb8};
+use crate::canvas::{Layer, Blend, Canvas, Chain, Clip, Coat, Paint, Shader, SoftMask, Source, dabs, dabs_in, fill_paper, rgb8};
 use crate::clip::{
     ClipNode, ClipWork, Cover, MARK_DEPTH, SampleScan, SpanGrid, clip_samples, collect_step_nodes, commit_span, commit_veil, each_px, intersect_chain_leaf_to_root, intersect_clip_shape,
     intersect_raster_shape, is_descendant,
@@ -336,6 +336,9 @@ pub struct Painted {
     pub late: bool,
 }
 
+/// Cajas sobre una misma columna de una banda a partir de las cuales no se mira si alguna va sola.
+const STACKED: usize = 64;
+
 /// What a thread needs to paint a band.
 struct Work {
     canvas: Canvas,
@@ -343,6 +346,18 @@ struct Work {
     raster: Raster,
     clip: ClipWork,
     seams: Seams,
+    alone: Alone,
+}
+
+/// Las operaciones de una banda que no pisan a ninguna otra (véase [`Tape::alone`]).
+#[derive(Default)]
+struct Alone {
+    /// Una por entrada de la lista de la banda; vacía si no hay ninguna.
+    is: Vec<bool>,
+    /// Las cajas de todas, con su sitio en la lista y si son de las que pueden ir solas.
+    boxes: Vec<(IRect, u32, bool)>,
+    /// De esas cajas, las que todavía llegan a la columna que se mira.
+    live: Vec<u32>,
 }
 
 thread_local! {
@@ -352,6 +367,7 @@ thread_local! {
         raster: Raster::new(),
         clip: ClipWork::default(),
         seams: Seams::default(),
+        alone: Alone::default(),
     });
 }
 
@@ -1796,7 +1812,9 @@ impl Tape {
 
     /// Paints the operations of band `i`, from the one at `at` on, on its canvas.
     #[allow(clippy::too_many_arguments)]
-    fn replay(&self, i: usize, mut at: usize, canvas: &mut Canvas, ws: &mut Scratch, raster: &mut Raster, cw: &mut ClipWork, seams: &mut Seams) {
+    /// Las que `skip` señala, por su sitio en la lista, se pintan aparte.
+    #[allow(clippy::too_many_arguments)]
+    fn replay(&self, i: usize, mut at: usize, skip: &[bool], canvas: &mut Canvas, ws: &mut Scratch, raster: &mut Raster, cw: &mut ClipWork, seams: &mut Seams) {
         cw.clear_cache();
         let bin = &self.bins[i];
         let mut seen = 0;
@@ -1810,6 +1828,10 @@ impl Tape {
         while at < bin.len() {
             if self.over(&mut asked) {
                 break;
+            }
+            if skip.get(at) == Some(&true) {
+                at += 1;
+                continue;
             }
             // In a knockout group too: paint that hides what is under it is there what it is anywhere.
             if self.nested {
@@ -1879,6 +1901,115 @@ impl Tape {
         }
     }
 
+    /// Busca en la banda `i`, desde la entrada `from`, las formas de un color liso cuya caja no toca
+    /// la de ninguna otra operación: lo que haya antes o después no las cambia, y pueden pintarse
+    /// en la página acabada sin pasar por la capa. Casi todas las letras de una página son así.
+    /// Dice si lo son todas las de la banda.
+    fn alone(&self, i: usize, from: usize, out: &mut Alone) -> bool {
+        let Alone { is, boxes, live } = out;
+        is.clear();
+        boxes.clear();
+        live.clear();
+        let bin = &self.bins[i];
+        let band = self.band_rect(i);
+        let (mut depth, mut some) = (0u32, false);
+        for (at, &k) in bin.iter().enumerate().skip(from) {
+            if k & DABS != 0 {
+                // Los puntos no dicen dónde caen.
+                return false;
+            }
+            let plain = |pen: &Pen| matches!(pen.ink, Ink::Solid(_)) && pen.blend == Blend::Normal && pen.smask.is_none();
+            let (r, can) = match &self.cmds[k as usize] {
+                Cmd::Push { rect, .. } => {
+                    depth += 1;
+                    if depth > 1 {
+                        continue;
+                    }
+                    (*rect, false)
+                }
+                Cmd::Pop { .. } => {
+                    depth = depth.saturating_sub(1);
+                    continue;
+                }
+                Cmd::Later { .. } | Cmd::Gone => continue,
+                // Lo que se pinta en un grupo no sale de él.
+                _ if depth > 0 => continue,
+                Cmd::Fill { cov, clip, pen } => (cov.bounds().intersect(&clip.rect), plain(pen)),
+                Cmd::Shape { shape, clip, pen } => (shape.bounds().intersect(&clip.rect), plain(pen)),
+                Cmd::Both { fill, stroke, clip, .. } => {
+                    let (a, b) = (fill.bounds(), stroke.bounds());
+                    let u = IRect { x0: a.x0.min(b.x0), y0: a.y0.min(b.y0), x1: a.x1.max(b.x1), y1: a.y1.max(b.y1) };
+                    (u.intersect(&clip.rect), false)
+                }
+                Cmd::Area { clip, .. } => (clip.rect, false),
+            };
+            let r = r.intersect(&band);
+            if r.is_empty() {
+                continue;
+            }
+            some |= can;
+            boxes.push((r, at as u32, can));
+        }
+        if !some {
+            return false;
+        }
+        boxes.sort_unstable_by_key(|b| (b.0.x0, b.1));
+        for n in 0..boxes.len() {
+            let r = boxes[n].0;
+            let mut m = 0;
+            while m < live.len() {
+                let o = live[m] as usize;
+                let q = boxes[o].0;
+                if q.x1 <= r.x0 {
+                    live.swap_remove(m);
+                    continue;
+                }
+                if q.y0 < r.y1 && r.y0 < q.y1 {
+                    boxes[o].2 = false;
+                    boxes[n].2 = false;
+                }
+                m += 1;
+            }
+            if live.len() >= STACKED {
+                return false;
+            }
+            live.push(n as u32);
+        }
+        is.resize(bin.len(), false);
+        let mut all = true;
+        for b in boxes.iter() {
+            is[b.1 as usize] = b.2;
+            all &= b.2;
+        }
+        all
+    }
+
+    /// Pinta en `dst`, las filas de la banda `i` ya en 8 bits, las operaciones que van solas.
+    fn replay_alone(&self, i: usize, dst: &mut [u8], w: &mut Work) {
+        let Work { ws, raster, clip: cw, alone, .. } = w;
+        if alone.is.is_empty() {
+            return;
+        }
+        let _p = h1_core::prof!("band.alone");
+        cw.clear_cache();
+        let band = self.band_rect(i);
+        let mut asked = 0;
+        for (&k, _) in self.bins[i].iter().zip(&alone.is).filter(|(_, is)| **is) {
+            if self.over(&mut asked) {
+                break;
+            }
+            let (Cmd::Fill { clip, pen, .. } | Cmd::Shape { clip, pen, .. }) = &self.cmds[k as usize] else { continue };
+            let Ink::Solid(rgb) = pen.ink else { continue };
+            let r = band.intersect(&clip.rect);
+            let through = clip.cov_in(r, band, raster, cw);
+            match &self.cmds[k as usize] {
+                Cmd::Shape { shape, .. } => shape.with_rows(ws, r.y0, r.y1, |cov| fill_paper(dst, band, cov, clip.rect, through, rgb, pen.alpha)),
+                Cmd::Fill { cov, .. } => fill_paper(dst, band, cov, clip.rect, through, rgb, pen.alpha),
+                _ => {}
+            }
+        }
+    }
+
     /// Paints operation `k` on the canvas of a band.
     #[inline]
     fn one(&self, k: u32, canvas: &mut Canvas, ws: &mut Scratch, raster: &mut Raster, cw: &mut ClipWork, seams: &mut Seams) {
@@ -1895,17 +2026,16 @@ impl Tape {
                     let b = shape.bounds();
                     let (y0, y1) = (r.y0.max(b.y0), r.y1.min(b.y1));
                     if y0 < y1 {
-                        let cov = {
-                            let _p = h1_core::prof!("band.raster");
-                            shape.rows(ws, y0, y1)
-                        };
-                        let _p = h1_core::prof!("band.fill");
                         let c = clip.cov_in(r, whole, raster, cw);
-                        if shape.lone {
-                            canvas.fill_with_cov(&cov, clip.rect, c, &pen.paint());
-                        } else {
-                            canvas.fill_beside(&cov, clip.rect, c, &pen.paint(), seams, b);
-                        }
+                        let _p = h1_core::prof!("band.raster");
+                        shape.with_rows(ws, y0, y1, |cov| {
+                            let _p = h1_core::prof!("band.fill");
+                            if shape.lone {
+                                canvas.fill_with_cov(cov, clip.rect, c, &pen.paint());
+                            } else {
+                                canvas.fill_beside(cov, clip.rect, c, &pen.paint(), seams, b);
+                            }
+                        });
                     }
                 }
                 Cmd::Both { fill, stroke, clip, pens } => {
@@ -1987,7 +2117,7 @@ impl Tape {
                     let (canvas, seams) = unsafe { (&mut shared.get()[i], &mut borders.get()[i]) };
                     WORK.with(|w| {
                         let w = &mut *w.borrow_mut();
-                        me.replay(i, 0, canvas, &mut w.ws, &mut w.raster, &mut w.clip, seams);
+                        me.replay(i, 0, &[], canvas, &mut w.ws, &mut w.raster, &mut w.clip, seams);
                     });
                 })
             });
@@ -2057,7 +2187,7 @@ impl Tape {
                     w.canvas.reset(r);
                     me.lay_ground(&mut w.canvas);
                     w.seams.begin(me.band_rect(i));
-                    me.replay(i, 0, &mut w.canvas, &mut w.ws, &mut w.raster, &mut w.clip, &mut w.seams);
+                    me.replay(i, 0, &[], &mut w.canvas, &mut w.ws, &mut w.raster, &mut w.clip, &mut w.seams);
                     put(&w.canvas, dst);
                 });
             }
@@ -2116,6 +2246,12 @@ impl Tape {
                 } else {
                     WORK.with(|w| {
                         let w = &mut *w.borrow_mut();
+                        w.alone.is.clear();
+                        let all = k == 1 && me.alone(i, from, &mut w.alone);
+                        if all {
+                            dst.fill(255);
+                            return me.replay_alone(i, dst, w);
+                        }
                         {
                             let _p = h1_core::prof!("band.reset");
                             w.canvas.reset(me.band_rect(i));
@@ -2124,10 +2260,13 @@ impl Tape {
                             }
                         }
                         w.seams.begin(me.band_rect(i));
-                        me.replay(i, from, &mut w.canvas, &mut w.ws, &mut w.raster, &mut w.clip, &mut w.seams);
+                        me.replay(i, from, &w.alone.is, &mut w.canvas, &mut w.ws, &mut w.raster, &mut w.clip, &mut w.seams);
                         me.met.fetch_add(w.canvas.met(), Ordering::Relaxed);
-                        let _p = h1_core::prof!("band.rgb8");
-                        rgb(&w.canvas.layers[0], dst);
+                        {
+                            let _p = h1_core::prof!("band.rgb8");
+                            rgb(&w.canvas.layers[0], dst);
+                        }
+                        me.replay_alone(i, dst, w);
                     });
                 }
             });
@@ -2384,6 +2523,76 @@ mod tests {
             assert!(far <= 1, "{case}: {far}");
         }
         assert!(saved > 200 && kept > 200, "{saved} {kept}");
+    }
+
+    /// Lo que va solo a la página es, byte a byte, lo que habría salido de la capa.
+    #[test]
+    fn lo_que_no_pisa_a_nadie_no_necesita_capa() {
+        let mut rng = Rng(0x7e11_ca70_0000_0042);
+        let (w, h) = (300, 150);
+        let whole = IRect { x0: 0, y0: 0, x1: w, y1: h };
+        let (mut bare, mut some, mut none) = (0, 0, 0);
+        for case in 0..300 {
+            let mut tapes = [Tape::new(w, h), Tape::new(w, h)];
+            let mut raster = Raster::new();
+            let round = {
+                let path = blob(&mut rng);
+                raster.begin(whole);
+                path.fill_into(&Matrix::new(260.0, 0.0, 0.0, 130.0, 10.0, 5.0), &mut raster);
+                raster.finish(FillRule::NonZero)
+            };
+            let mut open = false;
+            for _ in 0..1 + case % 60 {
+                let path = blob(&mut rng);
+                let s = 2.0 + rng.next() * 22.0;
+                let m = Matrix::new(s, 0.0, 0.0, -s, rng.next() * 310.0 - 5.0, rng.next() * 160.0 - 5.0);
+                let grey = rng.next() as f32;
+                let rgb = if rng.next() < 0.5 { [grey; 3] } else { [grey, rng.next() as f32, rng.next() as f32] };
+                let alpha = if rng.next() < 0.6 { 1.0 } else { rng.next() as f32 };
+                let blend = if case % 3 == 0 && rng.next() < 0.1 { Blend::Multiply } else { Blend::Normal };
+                let clip = match (rng.next() * 4.0) as usize {
+                    0 => Clip::rect(IRect { x0: 40, y0: 20, x1: 200, y1: 120 }),
+                    1 => Clip::rect(whole).intersect(round.clone()),
+                    _ => Clip::rect(whole),
+                };
+                let group = case % 4 == 0 && rng.next() < 0.1;
+                let lone = rng.next() < 0.7;
+                for t in &mut tapes {
+                    if group && !open {
+                        t.push(IRect { x0: 100, y0: 30, x1: 180, y1: 90 }, true, false, true);
+                    }
+                    raster.begin(whole);
+                    path.fill_into(&m, &mut raster);
+                    if let Some(mut shape) = raster.finish_shape(FillRule::NonZero) {
+                        shape.lone = lone;
+                        t.shape(shape, &clip, &Paint { src: Source::Solid(rgb), alpha, blend, smask: None });
+                    }
+                    if group && open {
+                        t.pop(&Clip::rect(whole), 0.7, Blend::Normal, None);
+                    }
+                }
+                open ^= group;
+            }
+            let [mut a, mut b] = tapes;
+            if open {
+                a.pop(&Clip::rect(whole), 1.0, Blend::Normal, None);
+                b.pop(&Clip::rect(whole), 1.0, Blend::Normal, None);
+            }
+            a.settle();
+            let mut found = Alone::default();
+            for i in 0..a.bins.len() {
+                let all = a.alone(i, 0, &mut found);
+                match found.is.contains(&true) {
+                    true if all => bare += 1,
+                    true => some += 1,
+                    false => none += 1,
+                }
+            }
+            // Lo que se pinta antes de tiempo pasa siempre por la capa.
+            b.play();
+            assert!(a.finish() == b.finish(), "{case}");
+        }
+        assert!(bare > 50 && some > 200 && none > 50, "{bare} {some} {none}");
     }
 
     #[test]

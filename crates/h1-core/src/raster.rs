@@ -809,21 +809,34 @@ impl Shape {
 
     /// Coverage of rows `y0..y1`, which must lie inside [`Shape::bounds`].
     pub fn rows(&self, ws: &mut Scratch, y0: i32, y1: i32) -> Cov {
+        let (a, b) = (y0.max(self.clip.y0), y1.min(self.clip.y1));
+        match &self.body {
+            Body::Outline { .. } if a < b => {
+                self.with_rows(ws, y0, y1, |_| ());
+                ws.take()
+            }
+            _ => self.with_rows(ws, y0, y1, Cov::clone),
+        }
+    }
+
+    /// Lo que da [`Shape::rows`], prestado desde donde se hizo: de una letra salen muchas máscaras
+    /// pequeñas, y copiar cada una para usarla una vez cuesta una petición de memoria por cabeza.
+    pub fn with_rows<R>(&self, ws: &mut Scratch, y0: i32, y1: i32, with: impl FnOnce(&Cov) -> R) -> R {
         let b = self.clip;
         let (y0, y1) = (y0.max(b.y0), y1.min(b.y1));
         if y0 >= y1 {
-            return Cov::new(y0);
+            return with(&Cov::new(y0));
         }
         match &self.body {
             Body::Outline { pts, chains, reach, even_odd, bands, scale } => {
                 let cx = Ctx { pts, chains, reach, clip: b, even_odd: *even_odd, bands: *bands, scale: *scale };
                 sweep::rows(&cx, ws, y0, y1);
-                ws.take()
+                with(&ws.out)
             }
-            Body::Rect(r) => small::rect_cov(r, b, y0, y1),
+            Body::Rect(r) => with(&small::rect_cov(r, b, y0, y1)),
             Body::Cells(v) => {
                 let w = b.width() as usize;
-                small::cells_cov(&v[(y0 - b.y0) as usize * w..(y1 - b.y0) as usize * w], w, b.x0, y0)
+                with(&small::cells_cov(&v[(y0 - b.y0) as usize * w..(y1 - b.y0) as usize * w], w, b.x0, y0))
             }
         }
     }

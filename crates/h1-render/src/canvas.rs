@@ -1423,6 +1423,68 @@ pub fn rgb8(px: &[f32], out: &mut [u8]) {
     h1_core::simd::rgba_to_rgb8(px, out);
 }
 
+/// Lo que [`rgb8`] deja de una capa vacía en la que solo se ha puesto un color liso: los mismos
+/// bytes, sin pasar por la capa.
+#[inline(always)]
+fn ink8(out: &mut [u8], s: Span<'_>, rgb: [f32; 3], alpha: f32) {
+    let px = out.as_chunks_mut::<3>().0;
+    let laid = |a: f32| {
+        let paper = 1.0 - a;
+        rgb.map(|c| to8(c * a + paper))
+    };
+    match s {
+        Span::Solid => px.fill(laid(alpha.min(1.0))),
+        Span::Aa(v) if rgb[0] == rgb[1] && rgb[1] == rgb[2] => {
+            for (p, &c) in px.iter_mut().zip(v) {
+                let a = c * alpha;
+                *p = [to8(rgb[0] * a + (1.0 - a)); 3];
+            }
+        }
+        Span::Aa(v) => {
+            for (p, &c) in px.iter_mut().zip(v) {
+                *p = laid(c * alpha);
+            }
+        }
+    }
+}
+
+/// Pone `cov` con un color liso sobre papel en el que nadie más pinta: `out` son las filas de
+/// `band`, ya en RGB de 8 bits. Queda como con [`Canvas::fill_with_cov`] en un lienzo vacío.
+pub(crate) fn fill_paper(out: &mut [u8], band: IRect, cov: &Cov, clip_rect: IRect, clip_cov: Option<&Cov>, rgb: [f32; 3], alpha: f32) {
+    let lim = band.intersect(&clip_rect);
+    if cov.is_empty() || lim.is_empty() || alpha <= 0.0 {
+        return;
+    }
+    let w = band.width() as usize;
+    let mut tmp: Vec<f32> = Vec::new();
+    for y in cov.y0.max(lim.y0)..cov.y1().min(lim.y1) {
+        let runs = cov.row(y);
+        let (Some(first), Some(last)) = (runs.first(), runs.last()) else { continue };
+        let row = &mut out[(y - band.y0) as usize * w * 3..][..w * 3];
+        let mut emit = |x0: i32, x1: i32, s: Span<'_>| {
+            let (cx0, cx1) = (x0.max(lim.x0), x1.min(lim.x1));
+            if cx0 >= cx1 {
+                return;
+            }
+            let s = match s {
+                Span::Solid => Span::Solid,
+                Span::Aa(v) => Span::Aa(&v[(cx0 - x0) as usize..(cx1 - x0) as usize]),
+            };
+            ink8(&mut row[(cx0 - band.x0) as usize * 3..(cx1 - band.x0) as usize * 3], s, rgb, alpha);
+        };
+        let through = clip_cov.map(|c| (c, c.row(y)));
+        match through {
+            // Donde el recorte lo deja pasar todo no hay nada que multiplicar.
+            Some((_, rb)) if !rb.iter().any(|r| r.a == h1_core::cov::SOLID && r.x0 <= first.x0 && r.x1 >= last.x1) => {
+                if !rb.is_empty() {
+                    Cov::intersect_row(cov, runs, clip_cov.unwrap_or(cov), rb, &mut tmp, &mut emit);
+                }
+            }
+            _ => runs.iter().for_each(|r| emit(r.x0, r.x1, cov.span(r))),
+        }
+    }
+}
+
 /// Normal blending of a constant colour: the hot path.
 #[inline(always)]
 fn span_solid_normal(layer: &mut Layer, y: i32, x0: i32, x1: i32, s: Span<'_>, rgb: [f32; 3], alpha: f32) {
