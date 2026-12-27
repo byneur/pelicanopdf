@@ -2,7 +2,7 @@
 //! Shadings: function-based, axial, radial and meshes.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use h1_core::doc::Document;
 use h1_core::geom::{IRect, Matrix, Rect};
@@ -15,6 +15,84 @@ use crate::color::ColorSpace;
 use crate::function::{Function, MAX_ARITY};
 use crate::tex::LayerShader;
 
+/// How the pixels of a page lie on it. The page's transform holds its scale already rounded, and
+/// undoing it rounds again; here the middle of a pixel is worked out from what the scale was made
+/// of, the page's long side and the pixels along it, with one rounding less.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Grid {
+    /// The transform whose pixels these are.
+    pub base: Matrix,
+    /// The page's long side, in its own units, and the pixels along it.
+    long: f64,
+    side: f64,
+    x: Axis,
+    y: Axis,
+}
+
+/// One axis of the page on the picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Axis {
+    /// It runs down the picture, not across it.
+    down: bool,
+    /// Where it is at the picture's first edge.
+    from: f64,
+    /// It runs against the picture.
+    back: bool,
+}
+
+impl Grid {
+    /// The grid of the page whose box is `bx`, turned by `rotate` degrees, with its long side of
+    /// `long` units on `side` pixels: the pixels of `base`.
+    pub fn of(bx: &Rect, rotate: i32, long: f64, side: u32, base: Matrix) -> Grid {
+        let axis = |down, from, back| Axis { down, from, back };
+        let (x, y) = match rotate {
+            90 => (axis(true, bx.x0, false), axis(false, bx.y0, false)),
+            180 => (axis(false, bx.x1, true), axis(true, bx.y0, false)),
+            270 => (axis(true, bx.x1, true), axis(false, bx.y1, true)),
+            _ => (axis(false, bx.x0, false), axis(true, bx.y1, true)),
+        };
+        Grid { base, long, side: side as f64, x, y }
+    }
+
+    /// The place on the page of the point `(fx, fy)` of the picture.
+    #[inline]
+    fn place(&self, fx: f64, fy: f64) -> (f64, f64) {
+        let along = |a: &Axis| {
+            let t = if a.down { fy } else { fx } * self.long / self.side;
+            if a.back { a.from - t } else { a.from + t }
+        };
+        (along(&self.x), along(&self.y))
+    }
+}
+
+/// A matrix undone on a point: what it adds is taken away first, and its turn and scale undone
+/// after. Where each coordinate comes from one alone the scale is undone by its whole reciprocal.
+#[derive(Clone, Copy)]
+struct Undo {
+    t: [f64; 2],
+    inv: [f64; 4],
+}
+
+impl Undo {
+    fn of(m: &Matrix) -> Option<Undo> {
+        let inv = if m.b == 0.0 && m.c == 0.0 {
+            [1.0 / m.a, 0.0, 0.0, 1.0 / m.d]
+        } else if m.a == 0.0 && m.d == 0.0 {
+            [0.0, 1.0 / m.b, 1.0 / m.c, 0.0]
+        } else {
+            let det = m.a * m.d - m.b * m.c;
+            [m.d / det, -m.c / det, -m.b / det, m.a / det]
+        };
+        inv.iter().all(|v| v.is_finite()).then_some(Undo { t: [m.e, m.f], inv })
+    }
+
+    #[inline]
+    fn apply(&self, (x, y): (f64, f64)) -> (f64, f64) {
+        let (u, v) = (x - self.t[0], y - self.t[1]);
+        (self.inv[0] * u + self.inv[1] * v, self.inv[2] * u + self.inv[3] * v)
+    }
+}
+
 /// Entries of the colour table of a one-input shading.
 const LUT: usize = 1024;
 
@@ -22,6 +100,12 @@ const LUT: usize = 1024;
 const MAX_AREA: i64 = 1 << 28;
 /// Points of a function-based shading worked out in one go.
 const FUNCTION_BLOCK: usize = 1 << 13;
+/// How far the colour in the middle of a sample of a function-based shading may be from the mean
+/// of those beside it, across and down together, before the sample is worked out finer. The mean
+/// of a colour that bends over a sample is off its middle by a twenty-fourth of that.
+const FUNCTION_BEND: f32 = 1.0 / 32.0;
+/// Points each way of a sample worked out finer.
+const FUNCTION_FINE: usize = 4;
 /// Rows of a mesh painted in one go.
 const MESH_ROWS: usize = 16;
 
@@ -165,8 +249,11 @@ impl Shading {
     }
 
     /// A paint source for `region`; `m` maps shading space to device space.
-    /// With `pattern`, pixels the shading leaves out show its background.
-    fn shader(self: &Arc<Self>, m: &Matrix, region: IRect, pattern: bool, recent: &mut Recent) -> Option<Arc<dyn Shader>> {
+    /// With `pattern`, pixels the shading leaves out show its background. With `mean`, the
+    /// target is one whose samples are brought down to the pixels of the page, as the texture
+    /// of a group is, and each holds the mean of a function-based shading over it. `grid` tells
+    /// how the pixels of the page lie on it.
+    fn shader(self: &Arc<Self>, m: &Matrix, region: IRect, pattern: bool, mean: bool, grid: Option<&Grid>, recent: &mut Recent) -> Option<Arc<dyn Shader>> {
         if region.is_empty() {
             return None;
         }
@@ -183,6 +270,19 @@ impl Shading {
             Kind::Function { domain, matrix } => {
                 let inv = matrix.then(m).invert()?;
                 let binv = if self.bbox.is_some() { m.invert() } else { None };
+                // On the pixels of the page the point is found through the page: the place of the
+                // pixel's middle on it, and the shading's own matrix undone on that. It is the same
+                // point but for its last figures, which are then the ones the page gives.
+                let through = grid.filter(|g| !mean && g.base == *m).and_then(|g| Some((*g, Undo::of(matrix)?)));
+                let point = move |fx: f64, fy: f64| -> (f64, f64) {
+                    match &through {
+                        Some((grid, undo)) => undo.apply(grid.place(fx, fy)),
+                        None => {
+                            let p = inv.apply(fx, fy);
+                            (p.x, p.y)
+                        }
+                    }
+                };
                 let w = region.width() as usize;
                 let h = region.height() as usize;
                 if (w as i64) * (h as i64) > MAX_AREA {
@@ -190,7 +290,6 @@ impl Shading {
                 }
                 let mut data = vec![0.0f32; w * h * 4];
                 {
-                    let shared = SharedMut::new(&mut data[..]);
                     let this = &**self;
                     let domain = *domain;
                     let n = this.cs.ncomp().min(MAX_ARITY);
@@ -201,6 +300,18 @@ impl Shading {
                         p.prepare();
                     }
                     let rows = (FUNCTION_BLOCK / w.max(1)).max(1);
+                    // Whether the middle (fx, fy) of a pixel, (px, py) to the function, is painted by it.
+                    let within = |px: f64, py: f64, fx: f64, fy: f64| -> bool {
+                        let mut inside = px >= domain[0] && px <= domain[1] && py >= domain[2] && py <= domain[3];
+                        if inside {
+                            if let (Some(b), Some(bi)) = (&this.bbox, &binv) {
+                                let q = bi.apply(fx, fy);
+                                inside = q.x >= b.x0 && q.x <= b.x1 && q.y >= b.y0 && q.y <= b.y1;
+                            }
+                        }
+                        inside
+                    };
+                    let shared = SharedMut::new(&mut data[..]);
                     pool().run(h.div_ceil(rows), |block| {
                         let (r0, r1) = (block * rows, ((block + 1) * rows).min(h));
                         // SAFETY: each task writes only its own rows.
@@ -214,23 +325,16 @@ impl Shading {
                             let fy = (region.y0 + y as i32) as f64 + 0.5;
                             for (x, o) in row.chunks_exact_mut(4).enumerate() {
                                 let fx = (region.x0 + x as i32) as f64 + 0.5;
-                                let p = inv.apply(fx, fy);
-                                let mut inside = p.x >= domain[0] && p.x <= domain[1] && p.y >= domain[2] && p.y <= domain[3];
-                                if inside {
-                                    if let (Some(b), Some(bi)) = (&this.bbox, &binv) {
-                                        let q = bi.apply(fx, fy);
-                                        inside = q.x >= b.x0 && q.x <= b.x1 && q.y >= b.y0 && q.y <= b.y1;
-                                    }
-                                }
-                                if !inside {
+                                let p = point(fx, fy);
+                                if !within(p.0, p.1, fx, fy) {
                                     if let Some(bg) = background {
                                         o.copy_from_slice(&[bg[0], bg[1], bg[2], 1.0]);
                                     }
                                 } else if many.is_some() {
                                     at.push(first + x as u32);
-                                    xs.extend_from_slice(&[p.x, p.y]);
+                                    xs.extend_from_slice(&[p.0, p.1]);
                                 } else {
-                                    let c = this.color(&[p.x, p.y]);
+                                    let c = this.color(&[p.0, p.1]);
                                     o.copy_from_slice(&[c[0], c[1], c[2], 1.0]);
                                 }
                             }
@@ -248,6 +352,81 @@ impl Shading {
                             out[k..k + 4].copy_from_slice(&[c[0], c[1], c[2], 1.0]);
                         }
                     });
+                    // On the page a pixel shows the function at its middle. The samples of a texture are
+                    // brought down to pixels, and there the middle of a sample is its mean only while the
+                    // colour goes straight across it. Where it bends, and most of all where it goes up and
+                    // down within a sample, the middle is one colour of many: those samples are found, and
+                    // then worked out again as the mean of several.
+                    if mean {
+                        let bent: Vec<Mutex<Vec<u32>>> = (0..h.div_ceil(rows)).map(|_| Mutex::new(Vec::new())).collect();
+                        let seen = &data[..];
+                        pool().run(bent.len(), |block| {
+                            let (r0, r1) = (block * rows, ((block + 1) * rows).min(h));
+                            let at = |x: usize, y: usize| &seen[(y * w + x) * 4..(y * w + x) * 4 + 3];
+                            let mut list = Vec::new();
+                            for y in r0..r1 {
+                                let (up, down) = (y.saturating_sub(1), (y + 1).min(h - 1));
+                                for x in 0..w {
+                                    let (c, l, r, u, d) = (at(x, y), at(x.saturating_sub(1), y), at((x + 1).min(w - 1), y), at(x, up), at(x, down));
+                                    if (0..3).any(|i| (l[i] + r[i] - 2.0 * c[i]).abs() + (u[i] + d[i] - 2.0 * c[i]).abs() > FUNCTION_BEND) {
+                                        list.push((y * w + x) as u32);
+                                    }
+                                }
+                            }
+                            if let Ok(mut b) = bent[block].lock() {
+                                *b = list;
+                            }
+                        });
+                        let shared = SharedMut::new(&mut data[..]);
+                        pool().run(bent.len(), |block| {
+                            let Ok(list) = bent[block].lock() else { return };
+                            let fine = FUNCTION_FINE;
+                            let mut at: Vec<usize> = Vec::with_capacity(list.len());
+                            let mut xs: Vec<f64> = Vec::with_capacity(2 * fine * fine * list.len());
+                            for &k in list.iter() {
+                                let (x, y) = (k as usize % w, k as usize / w);
+                                let (fx, fy) = ((region.x0 + x as i32) as f64, (region.y0 + y as i32) as f64);
+                                let p = inv.apply(fx + 0.5, fy + 0.5);
+                                if !within(p.x, p.y, fx + 0.5, fy + 0.5) {
+                                    continue;
+                                }
+                                at.push(k as usize * 4);
+                                for j in 0..fine {
+                                    for i in 0..fine {
+                                        let q = inv.apply(fx + (i as f64 + 0.5) / fine as f64, fy + (j as f64 + 0.5) / fine as f64);
+                                        xs.extend_from_slice(&[q.x.clamp(domain[0], domain[1]), q.y.clamp(domain[2], domain[3])]);
+                                    }
+                                }
+                            }
+                            if at.is_empty() {
+                                return;
+                            }
+                            let mut ys = Vec::new();
+                            if let Some(f) = many {
+                                ys.resize(xs.len() / 2 * n, 0.0f64);
+                                f.eval_many(&mut xs, &mut ys);
+                            }
+                            // SAFETY: each task writes only pixels of its own rows.
+                            let all = unsafe { shared.get() };
+                            let each = 1.0 / (fine * fine) as f32;
+                            let mut c = [0.0f32; MAX_ARITY];
+                            for (i, k) in at.iter().enumerate() {
+                                let mut sum = [0.0f32; 3];
+                                for s in i * fine * fine..(i + 1) * fine * fine {
+                                    let rgb = if many.is_some() {
+                                        for (c, y) in c.iter_mut().zip(&ys[s * n..(s + 1) * n]) {
+                                            *c = *y as f32;
+                                        }
+                                        this.cs.to_rgb(&c[..n])
+                                    } else {
+                                        this.color(&xs[s * 2..s * 2 + 2])
+                                    };
+                                    sum = [sum[0] + rgb[0], sum[1] + rgb[1], sum[2] + rgb[2]];
+                                }
+                                all[*k..*k + 3].copy_from_slice(&[sum[0] * each, sum[1] * each, sum[2] * each]);
+                            }
+                        });
+                    }
                 }
                 Some(Arc::new(LayerShader::new(region, data)))
             }
@@ -316,7 +495,7 @@ impl Shading {
 pub struct Recent {
     luts: VecDeque<(Arc<Shading>, Arc<[[f32; 3]]>)>,
     meshes: VecDeque<(Arc<Shading>, Matrix, Arc<Mesh>)>,
-    shaders: VecDeque<(Arc<Shading>, Matrix, IRect, bool, Arc<dyn Shader>)>,
+    shaders: VecDeque<(Arc<Shading>, Matrix, IRect, [bool; 3], Arc<dyn Shader>)>,
 }
 
 /// How many of a kind are kept, if they are not larger than `RECENT_BYTES` in all.
@@ -333,14 +512,17 @@ pub fn keep_few<T>(list: &mut VecDeque<T>, bytes: impl Fn(&T) -> usize) {
 
 impl Recent {
     /// See [`Shading::shader`].
-    pub fn shader(&mut self, s: &Arc<Shading>, m: &Matrix, region: IRect, pattern: bool) -> Option<Arc<dyn Shader>> {
+    pub fn shader(&mut self, s: &Arc<Shading>, m: &Matrix, region: IRect, pattern: bool, mean: bool, grid: Option<&Grid>) -> Option<Arc<dyn Shader>> {
         let pattern = pattern && s.background.is_some();
-        let same = |(of, at, r, p, _): &&(Arc<Shading>, Matrix, IRect, bool, _)| Arc::ptr_eq(of, s) && at == m && *r == region && *p == pattern;
+        let mean = mean && matches!(s.kind, Kind::Function { .. });
+        let grid = grid.filter(|g| !mean && g.base == *m && matches!(s.kind, Kind::Function { .. }));
+        let how = [pattern, mean, grid.is_some()];
+        let same = |(of, at, r, h, _): &&(Arc<Shading>, Matrix, IRect, [bool; 3], _)| Arc::ptr_eq(of, s) && at == m && *r == region && *h == how;
         if let Some((.., shader)) = self.shaders.iter().find(same) {
             return Some(shader.clone());
         }
-        let shader = s.shader(m, region, pattern, self)?;
-        self.shaders.push_back((s.clone(), *m, region, pattern, shader.clone()));
+        let shader = s.shader(m, region, pattern, mean, grid, self)?;
+        self.shaders.push_back((s.clone(), *m, region, how, shader.clone()));
         keep_few(&mut self.shaders, |(.., shader)| {
             let mut sum = 0;
             shader.holds(&mut |_, bytes| sum += bytes);

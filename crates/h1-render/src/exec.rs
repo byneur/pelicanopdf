@@ -158,8 +158,10 @@ struct Snap {
     fallback_font: Option<Arc<Font>>,
     next_key: usize,
     base: Matrix,
+    grid: Option<crate::shade::Grid>,
     os: f64,
     dev: f64,
+    tiled: f64,
     deadline: Option<Instant>,
     roomy: usize,
     most: usize,
@@ -451,8 +453,10 @@ impl Unit {
         it.res = snap.res;
         it.res_cache = snap.res_cache;
         it.res_keep = snap.res_keep;
+        it.grid = snap.grid;
         it.os = snap.os;
         it.dev = snap.dev;
+        it.tiled = snap.tiled;
         it.depth = snap.depth;
         it.active = snap.active;
         it.t.floor = snap.floor;
@@ -1328,8 +1332,10 @@ impl Interp<'_> {
             fallback_font: None,
             next_key: 0,
             base: self.base,
+            grid: self.grid,
             os: self.os,
             dev: self.dev,
+            tiled: self.tiled,
             deadline: self.deadline,
             roomy: self.roomy,
             most: self.most,
