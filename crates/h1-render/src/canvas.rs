@@ -1448,11 +1448,11 @@ impl Canvas {
     }
 
     /// The page as 8-bit RGB, each pixel the mean of `k × k` of the canvas, and what its tape has
-    /// to tell.
-    pub fn into_rgb8_of(mut self, k: usize) -> Painted {
+    /// to tell. En `spare`, si cabe (véase [`Tape::finish_of`]).
+    pub fn into_rgb8_of(mut self, k: usize, spare: Vec<u8>) -> Painted {
         self.settle();
         match self.tape.take() {
-            Some(t) => t.finish_of(k),
+            Some(t) => t.finish_of(k, spare),
             None => Painted { rgb: self.into_rgb8(), met: 0, work: 0, late: false },
         }
     }

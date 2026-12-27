@@ -643,7 +643,7 @@ fn the_clip_a_group_is_laid_through_counts_for_the_tape() {
         let mut t = Tape::new(64, 64);
         t.push(all, true, false, false);
         t.pop(clip, 1.0, Blend::Normal, None);
-        t.finish_of(1).work
+        t.finish_of(1, Vec::new()).work
     };
     let (few, many) = (work(&teeth(2)), work(&teeth(3000)));
     assert!(many > few + 6000 * 16, "{few} and {many}");

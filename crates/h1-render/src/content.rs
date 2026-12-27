@@ -12,6 +12,9 @@ use h1_core::object::{Dict, Object};
 /// operator takes more, and hostile streams may never use an operator.
 const MAX_OPERANDS: usize = 4096;
 
+/// Hasta aquí todos los enteros son un `f64` exacto.
+const EXACT: f64 = (1u64 << 53) as f64;
+
 pub struct ContentLexer<'a> {
     pub data: &'a [u8],
     pub pos: usize,
@@ -49,6 +52,21 @@ impl<'a> ContentLexer<'a> {
     /// dot). Always advances past the whole token.
     #[inline]
     fn number(&mut self) -> Object {
+        let start = self.pos;
+        let (v, whole) = crate::code::number(self.data, &mut self.pos);
+        if !whole {
+            Object::Real(v)
+        } else if v.abs() < EXACT {
+            Object::Int(v as i64)
+        } else {
+            self.pos = start;
+            self.long_number()
+        }
+    }
+
+    /// [`ContentLexer::number`] cifra a cifra: uno entero que no cabe en un `f64` sin redondeo.
+    #[cold]
+    fn long_number(&mut self) -> Object {
         let d = self.data;
         let mut p = self.pos;
         let mut neg = false;
@@ -298,6 +316,26 @@ mod tests {
         assert_eq!(r[4].1, b"re--3");
         assert_eq!(r[5].1, b"w");
         assert_eq!(r[6].0[0].as_num().unwrap(), 1.2);
+    }
+
+    #[test]
+    fn numbers_read_fast_are_those_read_slow() {
+        let mut texts: Vec<String> = ["-0", "0", "+7", "--3", "-.5", ".", "-", "5.", "1.2.3", "12abc", "3-4", "9007199254740991", "9007199254740993", "123456789012345678", "1234567890123456789012", "0.123456789012", "1234567.1234567", "12345678.12345678", "-00012.50"]
+            .map(String::from)
+            .to_vec();
+        texts.extend((0..4000u64).map(|i| {
+            let r = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            format!("{}{}.{}", if r & 1 == 0 { "-" } else { "" }, r % 10u64.pow((r >> 8) as u32 % 9), (r >> 20) % 10u64.pow((r >> 16) as u32 % 9))
+        }));
+        for t in &texts {
+            // Con sitio de sobra detrás, y al final de todo.
+            for tail in ["", " ", "/x", " 0 0 0 0 0 0 0 0 0 0 0 l"] {
+                let d = format!("{t}{tail}");
+                let (mut a, mut b) = (ContentLexer::new(d.as_bytes()), ContentLexer::new(d.as_bytes()));
+                assert_eq!(format!("{:?}", a.number()), format!("{:?}", b.long_number()), "{d}");
+                assert_eq!(a.pos, b.pos, "{d}");
+            }
+        }
     }
 
     #[test]

@@ -68,6 +68,8 @@ pub struct Renderer {
     /// left as it is, partial. Only where [`h1_core::sys::Counted`] is the allocator of the
     /// program: nothing is counted otherwise.
     pub room: usize,
+    /// La imagen de una página anterior, para la siguiente (véase [`Renderer::reuse`]).
+    spare: Vec<u8>,
 }
 
 pub struct Rendered {
@@ -87,6 +89,9 @@ pub struct Rendered {
     pub fine: bool,
 }
 
+/// La imagen más grande que se guarda de una página a otra.
+const MOST_SPARE: usize = 64 << 20;
+
 /// Pixel size of a page whose longest side takes `side` pixels.
 pub fn fit(w: f64, h: f64, side: u32) -> (usize, usize) {
     let s = side as f64;
@@ -102,12 +107,20 @@ impl Renderer {
     /// A renderer over a document other renderers use too, each on its own thread.
     pub fn shared(doc: Arc<Document>) -> Renderer {
         let layers = Layers::load(&doc);
-        Renderer { doc, cache: Cache::default(), layers, fine: Fine::Auto, in_order: false, room: crate::interp::ROOM }
+        Renderer { doc, cache: Cache::default(), layers, fine: Fine::Auto, in_order: false, room: crate::interp::ROOM, spare: Vec::new() }
     }
 
     /// Forgets everything kept between pages (after a failure in the middle of one).
     pub fn reset(&mut self) {
         self.cache = Cache::default();
+    }
+
+    /// Devuelve la imagen de una página que ya no hace falta, para pintar en ella la siguiente: pedir
+    /// otra de ese tamaño por página, y que llegue a ceros, cuesta más que pintar muchas de ellas.
+    pub fn reuse(&mut self, rgb: Vec<u8>) {
+        if rgb.len() <= MOST_SPARE {
+            self.spare = rgb;
+        }
     }
 
     /// Draws page `index` (from zero) with its longest side at `side` pixels.
@@ -143,7 +156,7 @@ impl Renderer {
         let (partial, canvas) = self.draw(&page, w, h, ctm, 1.0, deadline, if self.fine == Fine::Auto { Pass::Watched } else { Pass::Plain });
         let Painted { mut rgb, met, work, late } = {
             let _p = h1_core::prof!("page.rgb8");
-            canvas.into_rgb8_of(1)
+            canvas.into_rgb8_of(1, std::mem::take(&mut self.spare))
         };
         let partial = partial || late;
         // Too many edges met for coverage to tell what the page asks for: again, finer.
@@ -164,7 +177,7 @@ impl Renderer {
             let big = ctm.then(&Matrix::scale(k as f64, k as f64));
             let (cut, canvas) = self.draw(&page, w * k, h * k, big, k as f64, until, Pass::Fine);
             if !cut {
-                let p = canvas.into_rgb8_of(k);
+                let p = canvas.into_rgb8_of(k, Vec::new());
                 if !p.late {
                     rgb = p.rgb;
                     fine = true;

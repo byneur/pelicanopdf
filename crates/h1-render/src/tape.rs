@@ -2536,12 +2536,13 @@ impl Tape {
 
     /// Paints everything and returns the page as 8-bit RGB.
     pub fn finish(self) -> Vec<u8> {
-        self.finish_of(1).rgb
+        self.finish_of(1, Vec::new()).rgb
     }
 
     /// Paints everything and returns the page, each pixel the mean of `k × k` of the tape (1, 2, 4
-    /// or 8, that divide its sides).
-    pub fn finish_of(mut self, k: usize) -> Painted {
+    /// or 8, that divide its sides). Se escribe en `spare`, si da de sí: cada franja la llena su hilo,
+    /// así que da igual lo que tenga.
+    pub fn finish_of(mut self, k: usize, mut spare: Vec<u8>) -> Painted {
         let _p = h1_core::prof!("tape.finish");
         debug_assert!(self.ahead_of_all.is_none(), "a tape that is held is for another");
         self.settle();
@@ -2549,7 +2550,14 @@ impl Tape {
         let n = self.bins.len();
         let k = if matches!(k, 2 | 4 | 8) && self.w as usize % k == 0 && self.h as usize % k == 0 { k } else { 1 };
         let stride = self.w as usize / k * 3;
-        let mut out = vec![0u8; stride * (self.h as usize / k)];
+        let bytes = stride * (self.h as usize / k);
+        let mut out = if spare.capacity() >= bytes {
+            spare.resize(bytes, 0);
+            spare
+        } else {
+            drop(spare);
+            vec![0u8; bytes]
+        };
         if stride == 0 {
             return Painted { rgb: out, met: 0, work: self.work, late: false };
         }
@@ -2985,7 +2993,7 @@ mod tests {
                 }
             }
             let left = tape.laters.len();
-            (tape.finish_of(1), left)
+            (tape.finish_of(1, Vec::new()), left)
         };
         let ((made, none), (left, some)) = (paint(true), paint(false));
         assert!(none == 0 && some > 400, "{some} left for later");

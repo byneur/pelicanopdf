@@ -222,6 +222,7 @@ fn run(args: Vec<OsString>) -> i32 {
                 if let Err(e) = ok {
                     eprintln!("{name}: {e}");
                 }
+                renderer.reuse(img.rgb);
             }
             Ok(Err(e)) => {
                 emit(format!("{{\"paso\":\"pagina\",\"n\":{},\"error\":{}}}", n, json_str(&e.msg)));
