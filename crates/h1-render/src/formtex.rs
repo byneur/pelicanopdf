@@ -14,6 +14,7 @@
 //! made of copies, and copies laid over each other are not what they are when each is first
 //! brought down to the pixels of the page and laid then: one such group drawn directly on the
 //! page is put together at the samples of a texture, a strip at a time, and brought down after.
+//! That is for copies of copies: a group that places plain forms is drawn as it is.
 
 use std::sync::Arc;
 
@@ -39,6 +40,9 @@ const MAX_SIDE: u32 = 2048;
 const FUSED_SIDE: u32 = 4096;
 /// El menor de las de una hoja, que son pocas.
 const LEAF_SIDE: u32 = 128;
+/// Y el mayor: una hoja más grande sale en pocos sitios, y pintarla en cada uno cuesta menos que
+/// montarle una textura a cada figura.
+const LEAF_MOST: u32 = 512;
 /// Las figuras que tiene una hoja como mucho, y lo que ocupa.
 const LEAF_SHAPES: usize = 4;
 const LEAF_BYTES: usize = 1 << 17;
@@ -233,7 +237,8 @@ impl<'a> Interp<'a> {
             Some(r) => std::mem::replace(&mut self.res, Some(r.clone())),
             None => self.res.clone(),
         };
-        let copies = matches!(self.lookup(Cat::XObject, &name), Res::Form(_));
+        // Of copies in turn: with one level alone little is lost, and the group may be one of many.
+        let copies = matches!(self.lookup(Cat::XObject, &name), Res::Form(f) if arranged(&f.content).is_some());
         self.res = res;
         if !copies {
             return false;
@@ -382,6 +387,9 @@ impl<'a> Interp<'a> {
         let (dw, dh) = (b.width() * m.a.hypot(m.b), b.height() * m.c.hypot(m.d));
         let (Some(tw), Some(th), Some(inv)) = (side_fused(dw), side_fused(dh), m.invert()) else { return false };
         let (tw, th) = (tw.max(LEAF_SIDE), th.max(LEAF_SIDE));
+        if tw.max(th) > LEAF_MOST {
+            return false;
+        }
         let clip = saved.clip.intersect_rect(IRect::covering(&m.transform_rect(&b)).intersect(&self.t.canvas.rect()));
         if clip.is_empty() {
             return true;
