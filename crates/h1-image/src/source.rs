@@ -427,8 +427,14 @@ impl Layer {
             }
             let out = match name.as_bytes() {
                 b"FlateDecode" | b"Fl" => {
-                    // Deflate expands by 1032 at most.
-                    let hint = most.min(data.len().saturating_mul(1032).saturating_add(64));
+                    // Deflate expands by 1032 at most. Lo que ocupa lo que sale solo se sabe si son ya
+                    // las muestras: a otro filtro o a un códec le llega algo que ya venía apretado, y se
+                    // pide poco más de lo que entra. Hay sistemas que tardan en dar cien megas a cero.
+                    let hint = if i + 1 == n && max < MAX_BYTES {
+                        most.min(data.len().saturating_mul(1032).saturating_add(64))
+                    } else {
+                        data.len().saturating_add(data.len() / 4).saturating_add(4096)
+                    };
                     unpredict(inflate::inflate(&data, true, hint, most).0, &p)
                 }
                 b"LZWDecode" | b"LZW" => {

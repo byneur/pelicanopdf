@@ -65,6 +65,10 @@ pub struct Scratch {
     pub rgb: Vec<u16>,
     comps: Vec<u32>,
     cache: Vec<(u64, [u16; 3])>,
+    /// Lo que vale cada octeto en cada canal, y de qué escala: es la misma de una fila a la siguiente.
+    bytes: Option<([(f64, f64); 3], Box<[[u16; 256]; 3]>)>,
+    /// Lo mismo para una opacidad: de qué extremos y qué máximo.
+    pub(crate) greys: Option<([f64; 3], Box<[u16; 256]>)>,
 }
 
 pub fn to16(v: f32) -> u16 {
@@ -223,10 +227,14 @@ impl Converter {
         let scale: [(f64, f64); 3] =
             std::array::from_fn(|c| (l.lo[c] * 65535.0 + 0.5, (l.hi[c] - l.lo[c]) * 65535.0 / max));
         let one = self.packing.nc == 1;
+        // Fuera mientras se lee la fila, que se queda con lo demás.
+        let mut bytes = s.bytes.take();
         match self.row(raw, xa, xb, s) {
             Row::U8(r) => {
-                let t: [[u16; 256]; 3] =
-                    std::array::from_fn(|c| std::array::from_fn(|v| (scale[c].0 + scale[c].1 * v as f64) as u16));
+                let t = match &mut bytes {
+                    Some((of, t)) if *of == scale => t,
+                    other => &mut other.insert((scale, Box::new(std::array::from_fn(|c| std::array::from_fn(|v| (scale[c].0 + scale[c].1 * v as f64) as u16))))).1,
+                };
                 if one {
                     out.extend(r.iter().flat_map(|&v| [t[0][v as usize], t[1][v as usize], t[2][v as usize]]));
                 } else {
@@ -247,6 +255,7 @@ impl Converter {
                 }
             }
         }
+        s.bytes = bytes;
     }
 
     /// Opacity by the colour key of columns `xa..xb`, appended to `out`: none where every component is

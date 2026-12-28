@@ -117,17 +117,25 @@ impl Tex {
         })
     }
 
-    /// Ver `rows`.
-    fn rows(&self) -> &[[f32; 4]] {
+    /// Ver `rows`. Si lo pide quien va a repartir lo que venga después, lo hacen entre todos; si lo pide
+    /// uno de ellos, lo hace él y los demás lo esperan.
+    pub fn rows(&self) -> &[[f32; 4]] {
         self.rows.get_or_init(|| {
-            let sw = self.w + 1;
-            let mut out = vec![[0.0f32; 4]; sw * self.h];
+            let (sw, h) = (self.w + 1, self.h);
+            let mut out = vec![[0.0f32; 4]; sw * h];
             let sat = self.sat.as_chunks::<4>().0;
-            for ((row, up), at) in out.chunks_exact_mut(sw).zip(sat.chunks_exact(sw)).zip(sat[sw..].chunks_exact(sw)) {
-                for ((o, a), b) in row.iter_mut().zip(up).zip(at) {
-                    *o = std::array::from_fn(|q| (b[q] - a[q]) as f32);
+            let parts = if self.w * h < WORTH { 1 } else { h.min(4 * pool().threads()) };
+            let cells = SharedMut::new(&mut out[..]);
+            pool().run(parts, |i| {
+                let (from, to) = (h * i / parts, h * (i + 1) / parts);
+                // SAFETY: cada parte escribe solo en sus filas, que no son de ninguna otra.
+                let out = unsafe { &mut cells.get()[from * sw..to * sw] };
+                for ((row, up), at) in out.chunks_exact_mut(sw).zip(sat[from * sw..].chunks_exact(sw)).zip(sat[(from + 1) * sw..].chunks_exact(sw)) {
+                    for ((o, a), b) in row.iter_mut().zip(up).zip(at) {
+                        *o = std::array::from_fn(|q| (b[q] - a[q]) as f32);
+                    }
                 }
-            }
+            });
             out
         })
     }
@@ -456,6 +464,22 @@ impl TexShader {
     }
 }
 
+impl TexShader {
+    /// Si los puntos se leen por las sumas de cada fila (ver `Tex::rows`).
+    fn wants_rows(&self) -> bool {
+        let tex = &*self.tex;
+        self.turned.as_ref().is_some_and(|f| tex.periodic && tex.w > 0 && tex.h > 0 && tex.w <= NARROW && 2.0 * f.hv <= TALL)
+    }
+
+    /// Hace ya, entre todos los hilos, las tablas que va a pedir quien lo pinte.
+    pub fn ready(self) -> TexShader {
+        if self.wants_rows() {
+            self.tex.rows();
+        }
+        self
+    }
+}
+
 impl Shader for TexShader {
     fn holds(&self, note: &mut dyn FnMut(usize, usize)) {
         note(Arc::as_ptr(&self.tex) as usize, self.tex.bytes());
@@ -481,7 +505,7 @@ impl Shader for TexShader {
         let m = &self.inv;
         let fy = y as f64 + 0.5;
         let tex = &*self.tex;
-        let by_rows = self.turned.as_ref().filter(|f| tex.periodic && tex.w > 0 && tex.h > 0 && tex.w <= NARROW && 2.0 * f.hv <= TALL).map(|_| tex.rows());
+        let by_rows = self.wants_rows().then(|| tex.rows());
         for (i, o) in out.chunks_exact_mut(4).enumerate() {
             let fx = (x0 + i as i32) as f64 + 0.5;
             let u = m.a * fx + m.c * fy + m.e;

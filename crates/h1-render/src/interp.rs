@@ -48,7 +48,7 @@ pub use text::{Run, Shown, TextSink, TextState};
 use text::TextObject;
 
 /// Pixels from which a soft mask is painted in bands.
-const MASK_TAPED: i64 = 1 << 15;
+const MASK_TAPED: i64 = 1 << 13;
 /// Nesting of forms, patterns, masks and glyph procedures.
 pub const MAX_DEPTH: usize = 72;
 /// Saved graphics states; `q` beyond this is counted but not stored.
@@ -2001,7 +2001,9 @@ impl<'a> Interp<'a> {
         let finer = if nested { (NESTED_TEXELS / (self.tiled * self.os * self.dev)).max(4.0) } else { 4.0 };
         let size = |d: f64| -> u32 {
             let want = (finer * d).min(d.max(1024.0)).clamp(128.0, MOST_TEXELS);
-            (want.ceil() as u32).next_power_of_two()
+            // Girada, su tabla pesa lo suyo y no hay por qué doblarla: de sobra tiene lados de los que
+            // salen partidos entre los hilos y a la mitad.
+            if askew && !nested && want > 256.0 { (want.ceil() as u32).next_multiple_of(64) } else { (want.ceil() as u32).next_power_of_two() }
         };
         let (tw, th) = (size(dx), size(dy));
         let key = (form.key, tw, th, color.map(|c| c.map(f32::to_bits)).unwrap_or([u32::MAX; 3]));
@@ -2035,7 +2037,7 @@ impl<'a> Interp<'a> {
                 tex
             }
         };
-        Some(Arc::new(TexShader::new(tex, inv.then(&to_tex))))
+        Some(Arc::new(TexShader::new(tex, inv.then(&to_tex)).ready()))
     }
 
     /// Runs one pattern cell with the given matrix, clipped to its box.

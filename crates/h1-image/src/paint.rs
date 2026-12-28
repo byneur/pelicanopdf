@@ -121,7 +121,14 @@ pub struct Cuts {
 }
 
 /// The sum of many opacities.
+#[inline(always)]
 fn sum16(v: &[u16]) -> u64 {
+    // Con una máscara poco más fina que la imagen son una o dos.
+    match v {
+        [a] => return *a as u64,
+        [a, b] => return *a as u64 + *b as u64,
+        _ => {}
+    }
     v.chunks(4096).map(|c| c.iter().map(|&a| a as u32).sum::<u32>() as u64).sum()
 }
 
@@ -264,6 +271,8 @@ impl<'a> Painter<'a> {
                     first: false,
                     row: vec![0.0; x.ends.len() * 4],
                     opacity_of: None,
+                    wide: Vec::new(),
+                    wide_of: None,
                     tmp: Vec::new(),
                 })
             }
@@ -350,13 +359,18 @@ fn opacities(m: &Samples<'_>, raw: &[u8], xa: usize, xb: usize, s: &mut Scratch,
         (lo, hi) = if inverted { (0.0, 1.0) } else { (1.0, 0.0) };
     }
     let f = |v: u32| to16((lo + (hi - lo) * v as f64 / max) as f32);
+    let mut greys = s.greys.take();
     match m.conv.row(raw, xa, xb, s) {
         Row::U8(r) => {
-            let t: [u16; 256] = std::array::from_fn(|v| f(v as u32));
+            let t = match &mut greys {
+                Some((of, t)) if *of == [lo, hi, max] => t,
+                other => &mut other.insert(([lo, hi, max], Box::new(std::array::from_fn(|v| f(v as u32))))).1,
+            };
             out.extend(r.iter().map(|&v| t[v as usize]));
         }
         Row::U16(r) => out.extend(r.iter().map(|&v| f(v as u32))),
     }
+    s.greys = greys;
 }
 
 enum How<'p> {
@@ -454,6 +468,10 @@ struct Crosser<'p> {
     row: Vec<f64>,
     /// Which row of the mask the opacities at hand are from.
     opacity_of: Option<u32>,
+    /// Los colores de la fila de la imagen como se suman, con un uno detrás.
+    wide: Vec<[f64; 4]>,
+    /// De qué fila son.
+    wide_of: Option<u32>,
     tmp: Vec<u8>,
 }
 
@@ -481,7 +499,7 @@ impl Crosser<'_> {
                 let (_, m, w) = self.y.pieces[self.at];
                 if done != Some(m) {
                     done = Some(m);
-                    self.cross(m, xa, rgb, alpha, s);
+                    self.cross(y, m, xa, rgb, alpha, s);
                 }
                 for (a, &b) in self.sums.iter_mut().zip(&self.row) {
                     *a += w as f64 * b;
@@ -496,8 +514,8 @@ impl Crosser<'_> {
         }
     }
 
-    /// Horizontal sums of the row of colours at hand by row `m` of the mask.
-    fn cross(&mut self, m: u32, xa: usize, rgb: &[u16], alpha: &mut Vec<u16>, s: &mut Scratch) {
+    /// Horizontal sums of the row of colours at hand, which is `y` of the image, by row `m` of the mask.
+    fn cross(&mut self, y: u32, m: u32, xa: usize, rgb: &[u16], alpha: &mut Vec<u16>, s: &mut Scratch) {
         if m >= self.mask.rows() {
             self.row.fill(0.0);
             return;
@@ -514,15 +532,20 @@ impl Crosser<'_> {
             // A colour times the sum of its opacities: a mask much finer than the image is added
             // up a run of samples at a time.
             const K: f64 = 1.0 / 65535.0;
+            if self.wide_of != Some(y) {
+                self.wide_of = Some(y);
+                self.wide.clear();
+                self.wide.extend(rgb.iter().map(|c| [c[0] as f64, c[1] as f64, c[2] as f64, 1.0]));
+            }
             for (o, &end) in self.row.as_chunks_mut::<4>().0.iter_mut().zip(&self.runs.ends) {
                 let mut v = [0.0f64; 4];
                 for &(i, m, n, w) in &self.runs.list[at..end as usize] {
                     let a = w as f64 * sum16(&alpha[m as usize..(m + n) as usize]) as f64;
-                    let c = rgb[i as usize - xa];
-                    v[0] += a * K * c[0] as f64;
-                    v[1] += a * K * c[1] as f64;
-                    v[2] += a * K * c[2] as f64;
-                    v[3] += a;
+                    let (c, k) = (&self.wide[i as usize - xa], a * K);
+                    let k = [k, k, k, a];
+                    for q in 0..4 {
+                        v[q] += k[q] * c[q];
+                    }
                 }
                 at = end as usize;
                 *o = v;
