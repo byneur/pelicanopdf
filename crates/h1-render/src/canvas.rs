@@ -487,6 +487,8 @@ pub struct Canvas {
     /// ([`Shader::light`]) are noted here instead of painted: the layer gets its pixels, and they
     /// are painted, as soon as anything else is done to the canvas (see [`Canvas::settle`]).
     listing: Option<Vec<Listed>>,
+    /// Cada cosa pintada, en una hoja suya, si se piden aparte: las de antes de la última.
+    sheets: Option<Vec<Layer>>,
 }
 
 impl Canvas {
@@ -494,13 +496,13 @@ impl Canvas {
     pub fn new(w: i32, h: i32) -> Canvas {
         let mut base = Layer::new(IRect { x0: 0, y0: 0, x1: w, y1: h });
         base.px_mut().fill(1.0);
-        Canvas { layers: vec![base], scratch: Scratch::default(), probe: None, behind: None, clip_cache: None, clip_marks: Marks::default(), seams: None, seams_on: (0, IRect::EMPTY), tape: None, listing: None }
+        Canvas { layers: vec![base], scratch: Scratch::default(), probe: None, behind: None, clip_cache: None, clip_marks: Marks::default(), seams: None, seams_on: (0, IRect::EMPTY), tape: None, listing: None, sheets: None }
     }
 
     /// A white page of `w × h` pixels whose paint is recorded and rendered by
     /// [`Canvas::into_rgb8`], in bands and on every thread.
     pub fn recording(w: i32, h: i32) -> Canvas {
-        Canvas { layers: Vec::new(), scratch: Scratch::default(), probe: None, behind: None, clip_cache: None, clip_marks: Marks::default(), seams: None, seams_on: (0, IRect::EMPTY), tape: Some(Box::new(Tape::new(w, h))), listing: None }
+        Canvas { layers: Vec::new(), scratch: Scratch::default(), probe: None, behind: None, clip_cache: None, clip_marks: Marks::default(), seams: None, seams_on: (0, IRect::EMPTY), tape: Some(Box::new(Tape::new(w, h))), listing: None, sheets: None }
     }
 
     /// True when paint is being recorded instead of applied.
@@ -526,7 +528,7 @@ impl Canvas {
 
     /// A canvas that records what is painted on it.
     pub fn taped(tape: Tape) -> Canvas {
-        Canvas { layers: Vec::new(), scratch: Scratch::default(), probe: None, behind: None, clip_cache: None, clip_marks: Marks::default(), seams: None, seams_on: (0, IRect::EMPTY), tape: Some(Box::new(tape)), listing: None }
+        Canvas { layers: Vec::new(), scratch: Scratch::default(), probe: None, behind: None, clip_cache: None, clip_marks: Marks::default(), seams: None, seams_on: (0, IRect::EMPTY), tape: Some(Box::new(tape)), listing: None, sheets: None }
     }
 
     /// Whether [`Canvas::dabbing`] gives a tape.
@@ -603,7 +605,34 @@ impl Canvas {
 
     /// A canvas whose bottom layer is transparent (pattern cells, masks).
     pub fn transparent(rect: IRect) -> Canvas {
-        Canvas { layers: vec![Layer::new(rect)], scratch: Scratch::default(), probe: None, behind: None, clip_cache: None, clip_marks: Marks::default(), seams: None, seams_on: (0, IRect::EMPTY), tape: None, listing: None }
+        Canvas { layers: vec![Layer::new(rect)], scratch: Scratch::default(), probe: None, behind: None, clip_cache: None, clip_marks: Marks::default(), seams: None, seams_on: (0, IRect::EMPTY), tape: None, listing: None, sheets: None }
+    }
+
+    /// Como [`Canvas::transparent`], pero cada cosa que se pinta va en una hoja suya (ver
+    /// [`Canvas::into_sheets`]).
+    pub(crate) fn apart(rect: IRect) -> Canvas {
+        let mut c = Canvas::transparent(rect);
+        c.sheets = Some(Vec::new());
+        c
+    }
+
+    /// Las hojas de un lienzo de los de [`Canvas::apart`] en las que hay algo, en orden.
+    pub(crate) fn into_sheets(mut self) -> Vec<Layer> {
+        self.turn();
+        let mut all = self.sheets.unwrap_or_default();
+        all.retain(|l| l.px().as_chunks::<4>().0.iter().any(|p| p[3] > 0.0));
+        all
+    }
+
+    /// Lo que se pinte ahora va en otra hoja, si van aparte.
+    #[inline]
+    fn turn(&mut self) {
+        if self.sheets.is_some() {
+            let new = Layer::new(self.layers[0].rect);
+            let old = std::mem::replace(&mut self.layers[0], new);
+            self.sheets.as_mut().unwrap().push(old);
+            self.part_seams();
+        }
     }
 
     /// A canvas like [`Canvas::transparent`] that puts off the fills of paint that can wait, for
@@ -837,6 +866,7 @@ impl Canvas {
 
     /// Paints a mask through the clip.
     pub fn fill_mask(&mut self, m: Mask, clip: &Clip, p: &Paint<'_>) {
+        self.turn();
         // Una figura sin más recorte que un rectángulo también puede esperar.
         if self.can_wait(p)
             && clip.mask.is_none()
@@ -1202,6 +1232,7 @@ impl Canvas {
 
     /// Paints the whole clip region.
     pub fn fill_clip(&mut self, clip: &Clip, p: &Paint<'_>) {
+        self.turn();
         if let Some(t) = &mut self.tape {
             t.area(clip, p);
             return;

@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! Shapes far smaller than a pixel.
 //!
 //! A map with a million buildings, a drawing at a thousandth of its scale: whatever is much smaller
@@ -1857,10 +1858,12 @@ impl Interp<'_> {
     /// same ink, as how much of each pixel the stroke covers, so that a line is the same line
     /// wherever it is drawn.
     fn stroke_hair_cover(&mut self, lim: IRect) -> bool {
-        let Some(width) = self.hair_width() else { return false };
-        if self.t.hidden != 0 {
+        // La tinta se suma donde la línea se cruza consigo misma, y en un grupo de copias eso se repite
+        // en cada nivel: ahí se traza entera, que cuenta una vez.
+        if self.fused || self.t.hidden != 0 {
             return false;
         }
+        let Some(width) = self.hair_width() else { return false };
         let gs = &self.t.gs;
         let job = HairJob { m: gs.ctm, lim, weight: width, alpha: 1.0, rgb: [0.0; 3], cap: gs.line.cap, clip: gs.clip.clone(), blend: gs.blend, smask: None };
         let Some(cov) = job.cover(&self.t.path.verbs, &self.t.path.pts) else { return false };

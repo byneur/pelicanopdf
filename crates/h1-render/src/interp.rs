@@ -527,6 +527,8 @@ pub struct Interp<'a> {
     dev: f64,
     /// Texels of the pattern texture being drawn per pixel of the target its pattern is laid on.
     tiled: f64,
+    /// Si se está componiendo un grupo de copias a las muestras de una textura.
+    pub(crate) fused: bool,
     deadline: Option<Instant>,
     /// Bytes of large blocks alive past which room is made (see `crowded`), and those past which
     /// the page is left as it is.
@@ -652,6 +654,7 @@ impl<'a> Interp<'a> {
             os: 1.0,
             dev: 1.0,
             tiled: 1.0,
+            fused: false,
             deadline,
             roomy: live.saturating_add(room),
             most: live.saturating_add(room.saturating_mul(2)),
@@ -1785,6 +1788,10 @@ impl<'a> Interp<'a> {
             return;
         }
         if !force_group && form.group.as_ref().is_some_and(|g| g.isolated && !g.knockout) && (self.draw_cached(form, &saved) || self.draw_fine(form, &saved)) {
+            self.t.gs = saved;
+            return;
+        }
+        if self.fused && !force_group && self.draw_leaf(form, &saved) {
             self.t.gs = saved;
             return;
         }

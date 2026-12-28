@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! Edge cases for tiling patterns, Type 3 fonts, optional content and shadings.
 
 use h1_core::doc::Document;
@@ -702,5 +703,46 @@ trailer<</Root 1 0 R>>
             }
             assert!(inside >= 30, "matrix {m:?} turned {rotate}: only {inside} places looked at");
         }
+    }
+}
+
+/// Un grupo de copias de copias, derecho y torcido, sale como el mismo dibujo hecho sin que se note
+/// que lo es: solo los bordes, que caen en otras muestras, cambian algo.
+#[test]
+fn a_turned_group_of_copies_is_what_it_is_drawn_straight() {
+    let page = |turn: f64, plain: &str| {
+        let (s, c) = turn.to_radians().sin_cos();
+        let (a, b) = (0.08 * c, 0.08 * s);
+        let copies = "q /A gs 0.5 0 0 0.5 0 0 cm /F Do Q q /B gs 0.45 0.1 -0.1 0.45 500 100 cm /F Do Q q 0.5 0 0 0.5 250 480 cm /F Do Q";
+        let leaf = "q 100 100 800 700 re W n 0.2 0.5 0.9 rg 0 0 1000 1000 re f Q 0.8 0.3 0.1 rg 300 300 300 500 re f 20 w 0 0.4 0 RG 100 100 m 900 900 l S";
+        let group = "/Type/XObject/Subtype/Form/BBox[0 0 1000 1000]/Group<</S/Transparency/I true/CS/DeviceRGB>>";
+        let top = format!("{plain} {copies}");
+        let content = format!("{a} {b} {} {a} {} {} cm /F Do", -b, 50.0 - 500.0 * (a - b), 50.0 - 500.0 * (a + b));
+        let objects = format!(
+            "20 0 obj<<{group}/Resources<</XObject<</F 21 0 R>>/ExtGState<</A 30 0 R/B 31 0 R>>>>/Length {}>>stream\n{top}\nendstream endobj\n\
+             21 0 obj<<{group}/Resources<</XObject<</F 22 0 R>>/ExtGState<</A 30 0 R/B 31 0 R>>>>/Length {}>>stream\n{copies}\nendstream endobj\n\
+             22 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 1000 1000]/Resources<<>>/Length {}>>stream\n{leaf}\nendstream endobj\n\
+             30 0 obj<</Type/ExtGState/ca 0.7/CA 0.5/BM/Multiply>>endobj\n31 0 obj<</Type/ExtGState/ca 0.9/BM/Screen>>endobj\n",
+            top.len(),
+            copies.len(),
+            leaf.len(),
+        );
+        render(&content, "/XObject<</F 20 0 R>>", &objects, 300)
+    };
+    for turn in [0.0, 20.0, 137.0] {
+        // Un color que no usa nadie basta para que no parezca un grupo de copias.
+        let (made, straight) = (page(turn, ""), page(turn, "0 g"));
+        let (mut sum, mut inked) = (0, 0);
+        for y in 0..300 {
+            for x in 0..300 {
+                let (p, q) = (made(x, y), straight(x, y));
+                inked += usize::from(q != [255; 3]);
+                let off = (0..3).map(|i| p[i].abs_diff(q[i])).max().unwrap();
+                assert!(off <= 90, "{turn}: ({x}, {y}) {p:?}, no {q:?}");
+                sum += off as usize;
+            }
+        }
+        assert!(inked > 15_000, "{turn}: {inked}");
+        assert!(sum < 2 * inked, "{turn}: {sum} en {inked}");
     }
 }

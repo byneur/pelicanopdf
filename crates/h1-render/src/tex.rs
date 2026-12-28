@@ -37,6 +37,8 @@ pub struct Tex {
     pub opaque: bool,
     /// Lo que suma cada fila por su lado hasta cada texel, `(w + 1) × h`: se hace al pedirlo.
     rows: OnceLock<Vec<[f32; 4]>>,
+    /// La misma a la mitad por lado: se hace al pedirla.
+    half: OnceLock<Arc<Tex>>,
 }
 
 impl Tex {
@@ -91,12 +93,28 @@ impl Tex {
             });
         }
         let opaque = opaque.into_inner();
-        Tex { w, h, sat, periodic, opaque, rows: OnceLock::new() }
+        Tex { w, h, sat, periodic, opaque, rows: OnceLock::new(), half: OnceLock::new() }
     }
 
     /// Con las sumas de cada fila, que las pide quien la mira girada.
     pub fn bytes(&self) -> usize {
         self.sat.len() * if self.periodic { 12 } else { 8 }
+    }
+
+    /// La textura a la mitad por lado, cada texel la media de cuatro. Con lados pares.
+    fn half(&self) -> &Arc<Tex> {
+        self.half.get_or_init(|| {
+            let (w, h, sw) = (self.w / 2, self.h / 2, self.w + 1);
+            let sat = self.sat.as_chunks::<4>().0;
+            let mut px = Vec::with_capacity(w * h * 4);
+            for y in 0..h {
+                let (up, at) = (&sat[2 * y * sw..][..sw], &sat[(2 * y + 2) * sw..][..sw]);
+                for x in 0..w {
+                    px.extend((0..4).map(|q| (0.25 * ((at[2 * x + 2][q] - at[2 * x][q]) - (up[2 * x + 2][q] - up[2 * x][q]))) as f32));
+                }
+            }
+            Arc::new(Tex::new(&px, w, h, self.periodic))
+        })
     }
 
     /// Ver `rows`.
@@ -350,6 +368,18 @@ impl TexShader {
         });
         // When magnifying, a half-texel box keeps edges from stair-stepping.
         TexShader { tex, inv, hu: hu.max(0.5), hv: hv.max(0.5), turned }
+    }
+
+    /// La textura interpolada en el centro de cada píxel, que es la media de una caja de un texel: para
+    /// colocarla en otra, donde la huella entera la emborrona. Si le sobran texels, reducida a la
+    /// mitad mientras quede uno por píxel.
+    pub fn sharp(mut tex: Arc<Tex>, mut inv: Matrix) -> TexShader {
+        while inv.a.hypot(inv.b).min(inv.c.hypot(inv.d)) >= 2.0 * (1.0 - 1e-4) && tex.w % 2 == 0 && tex.h % 2 == 0 {
+            let half = tex.half().clone();
+            tex = half;
+            inv = inv.then(&Matrix::scale(0.5, 0.5));
+        }
+        TexShader { tex, inv, hu: 0.5, hv: 0.5, turned: None }
     }
 
     /// [`TexShader::mean_turned`] de una textura que se repite, fila a fila y con la tabla de cada una.

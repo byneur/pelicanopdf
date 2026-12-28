@@ -162,6 +162,7 @@ struct Snap {
     os: f64,
     dev: f64,
     tiled: f64,
+    fused: bool,
     deadline: Option<Instant>,
     roomy: usize,
     most: usize,
@@ -457,6 +458,7 @@ impl Unit {
         it.os = snap.os;
         it.dev = snap.dev;
         it.tiled = snap.tiled;
+        it.fused = snap.fused;
         it.depth = snap.depth;
         it.active = snap.active;
         it.t.floor = snap.floor;
@@ -1336,6 +1338,7 @@ impl Interp<'_> {
             os: self.os,
             dev: self.dev,
             tiled: self.tiled,
+            fused: self.fused,
             deadline: self.deadline,
             roomy: self.roomy,
             most: self.most,

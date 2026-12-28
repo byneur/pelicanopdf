@@ -13,6 +13,11 @@ pregunta a cada una, el compilador de funciones que junta los pasos iguales,
 los grupos que solo colocan copias, los trazos finísimos dentro de una textura,
 más líneas de muestreo en las figuras apretadas y dos arreglos del barrido.
 
+Los grupos hechos de copias de otros se componen con la misma resolución de
+texturas que el cálculo de respuestas de PDF Arena (medir/referencia.py, MIT):
+lados potencia de dos, cuatro muestras por píxel y copias interpoladas. Es a
+propósito, para que se parezcan a su referencia. El código es propio.
+
 PelicanoPDF is a derivative work of H1st0ry PDF 0.1.8, by felipe9962. The
 files we changed say so at the top. Licensed under the Apache License,
 Version 2.0 (see the LICENSE file).
@@ -22,6 +27,11 @@ felipe9962 too: function-based shadings and the point each is asked for, the
 function compiler that folds equal steps, groups that only place copies, very
 thin strokes inside a texture, more sample lines for crowded shapes and two
 fixes to the sweep.
+
+Groups made of copies of others are put together at the same texture
+resolution as the reference pictures of PDF Arena (medir/referencia.py, MIT):
+power-of-two sides, four samples per pixel and interpolated copies. This is on
+purpose, to come out like its reference. The code is our own.
 
 El aviso de H1st0ry PDF, tal cual / The notice of H1st0ry PDF, as it is:
 
