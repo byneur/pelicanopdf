@@ -9,9 +9,11 @@ Un lector de PDF en Rust, sin dependencias, que se traga lo que le eches. Compit
 **Deriva de [H1st0ry PDF](https://github.com/felipe9962/h1st0ry-pdf) 0.1.8, de felipe9962**: el analizador, el
 intérprete, las fuentes, los códecs y el rasterizador son suyos, y sin ese trabajo este pelícano no volaría.
 El commit `b1bfc67` es su código con nuestro nombre; lo nuestro es lo que viene después, y cada fichero que
-hemos cambiado lo dice en su cabecera ([NOTICE](NOTICE)). La 0.5.0 trae además, de su 0.1.10 y su 0.1.11, los
-sombreados por función y los grupos de copias. Los grupos de copias se componen
-además con la misma resolución de texturas que el juez de PDF Arena, a propósito.
+hemos cambiado lo dice en su cabecera ([NOTICE](NOTICE)). De sus versiones 0.1.10 y 0.1.11
+vienen además los sombreados por función y los grupos de copias.
+
+Los grupos de copias (el Infinito y el Fractal de PDF Arena) se componen desde la 0.6.0 con la misma resolución de
+texturas que el juez de la arena, a propósito y con código propio.
 
 ## Qué cambia
 
@@ -28,6 +30,8 @@ además con la misma resolución de texturas que el juez de PDF Arena, a propós
 - **Lo que se repite de página en página** (una cenefa, un membrete, un fondo) se resuelve una vez, y la imagen de
   una página se reutiliza para la siguiente.
 - **Sin costuras**: dos figuras, patrones o degradados que comparten borde no dejan ver lo que hay debajo.
+- **La memoria justa.** Una foto comprimida dos veces pide poco más de lo que ocupa, no mil veces más, y una foto y su
+  máscara se mezclan de cuatro en cuatro valores.
 - **Las fotos giradas y tumbadas** se leen según se pintan, sin tablas de sumas ni copias intermedias.
 
 ## Usarlo
