@@ -279,6 +279,11 @@ pub trait Shader: Send + Sync {
     /// others are free to help with what that takes.
     fn ready(&self) {}
 
+    /// Cuántos valores hacer, por lo menos, para que compense darle la tarea a otro hilo.
+    fn grain(&self) -> usize {
+        BAND_VALUES as usize
+    }
+
     /// Whether it keeps no pixels of its own and makes them as they are asked for: painting with
     /// it can wait.
     fn light(&self) -> bool {
@@ -1617,7 +1622,7 @@ fn put_opaque(dst: &mut [f32], sh: &dyn Shader, y: i32, x0: i32, until: i32, alp
 /// too few for the sharing to save anything. Con `solid_only`, sin los bordes.
 fn rows_abreast(layer: &mut Layer, lim: IRect, ys: std::ops::Range<i32>, cov: &Cov, clip_cov: Option<&Cov>, sh: &dyn Shader, alpha: f32, solid_only: bool) -> bool {
     let wide = lim.width().max(1) as usize;
-    let most = (BAND_VALUES as usize / (4 * wide)).max(1);
+    let most = (sh.grain() / (4 * wide)).max(1);
     let parts = ((ys.end - ys.start).max(0) as usize).div_ceil(most);
     if parts < PARTS_WORTH || pool().threads() < 2 {
         return false;

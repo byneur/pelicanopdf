@@ -17,6 +17,9 @@ const WORTH: usize = 1 << 15;
 /// Columnas que se suman juntas de arriba abajo.
 const ABREAST: usize = 64;
 
+/// Lo que da a cada hilo quien mira una textura girada: mil píxeles.
+const TURNED_VALUES: usize = 1 << 12;
+
 /// The least alpha taken for opaque: sums of parts that make a whole fall short of it by their
 /// rounding, and no further.
 pub(crate) const OPAQUE: f32 = 1.0 - 1e-5;
@@ -32,6 +35,8 @@ pub struct Tex {
     pub periodic: bool,
     /// No texel lets anything be seen through it.
     pub opaque: bool,
+    /// Lo que suma cada fila por su lado hasta cada texel, `(w + 1) × h`: se hace al pedirlo.
+    rows: OnceLock<Vec<[f32; 4]>>,
 }
 
 impl Tex {
@@ -86,11 +91,27 @@ impl Tex {
             });
         }
         let opaque = opaque.into_inner();
-        Tex { w, h, sat, periodic, opaque }
+        Tex { w, h, sat, periodic, opaque, rows: OnceLock::new() }
     }
 
+    /// Con las sumas de cada fila, que las pide quien la mira girada.
     pub fn bytes(&self) -> usize {
-        self.sat.len() * 8
+        self.sat.len() * if self.periodic { 12 } else { 8 }
+    }
+
+    /// Ver `rows`.
+    fn rows(&self) -> &[[f32; 4]] {
+        self.rows.get_or_init(|| {
+            let sw = self.w + 1;
+            let mut out = vec![[0.0f32; 4]; sw * self.h];
+            let sat = self.sat.as_chunks::<4>().0;
+            for ((row, up), at) in out.chunks_exact_mut(sw).zip(sat.chunks_exact(sw)).zip(sat[sw..].chunks_exact(sw)) {
+                for ((o, a), b) in row.iter_mut().zip(up).zip(at) {
+                    *o = std::array::from_fn(|q| (b[q] - a[q]) as f32);
+                }
+            }
+            out
+        })
     }
 
     /// Integral of the texture over `[0, x] × [0, y]`, with `0 ≤ x ≤ w` and
@@ -234,6 +255,12 @@ impl Tex {
 /// slabs.
 const ROWS: usize = 16;
 
+/// Alto, en texels, de la huella girada más alta que se suma fila a fila con la tabla de cada fila:
+/// lo que pide de memoria es la cuarta parte que con la otra. Las filas de una textura más ancha que
+/// `NARROW` suman demasiado para guardarlas así.
+const TALL: f64 = 64.0;
+const NARROW: usize = 4096;
+
 /// The footprint of a pixel that does not lie along the axes of the texture: the parallelogram
 /// `s·e1 + r·e2` around its centre, with `s` and `r` in ±½.
 struct Turned {
@@ -245,9 +272,34 @@ struct Turned {
     d: f64,
     /// Half its height.
     hv: f64,
+    /// `1 / b`, o nada si no sube, y la mitad de lo que mide en `s` lo que queda dentro en cada línea.
+    ib: f64,
+    reach: f64,
+    /// Lo que avanza la línea con `s`, y lo que se corre con su altura.
+    slope: f64,
+    lean: f64,
 }
 
 impl Turned {
+    fn new(a: f64, b: f64, c: f64, d: f64, hv: f64) -> Turned {
+        let ib = if b != 0.0 { 1.0 / b } else { 0.0 };
+        let reach = if b != 0.0 { 0.5 * (d * ib).abs() } else { f64::INFINITY };
+        Turned { a, b, c, d, hv, ib, reach, slope: a - b * c / d, lean: c / d }
+    }
+
+    /// Lo mismo que [`Turned::across`], con las divisiones ya hechas.
+    #[inline(always)]
+    fn ends(&self, t: f64) -> Option<(f64, f64)> {
+        let mid = t * self.ib;
+        let (s0, s1) = ((mid - self.reach).max(-0.5), (mid + self.reach).min(0.5));
+        if s1 <= s0 {
+            return None;
+        }
+        let shift = t * self.lean;
+        let (p, q) = (s0 * self.slope + shift, s1 * self.slope + shift);
+        Some(if self.slope < 0.0 { (q, p) } else { (p, q) })
+    }
+
     /// Where the line `t` above the centre crosses it: both ends, from the centre.
     #[inline]
     fn across(&self, t: f64) -> Option<(f64, f64)> {
@@ -294,10 +346,47 @@ impl TexShader {
         // Magnified, the box below it is.
         let turned = (det.is_finite() && hv.is_finite() && det.abs() >= 1.0 && tilt > 1e-3 * det.abs()).then(|| {
             let (e1, e2) = if inv.d.abs() < inv.b.abs() { ((inv.c, inv.d), (inv.a, inv.b)) } else { ((inv.a, inv.b), (inv.c, inv.d)) };
-            Turned { a: e1.0, b: e1.1, c: e2.0, d: e2.1, hv }
+            Turned::new(e1.0, e1.1, e2.0, e2.1, hv)
         });
         // When magnifying, a half-texel box keeps edges from stair-stepping.
         TexShader { tex, inv, hu: hu.max(0.5), hv: hv.max(0.5), turned }
+    }
+
+    /// [`TexShader::mean_turned`] de una textura que se repite, fila a fila y con la tabla de cada una.
+    #[inline]
+    fn mean_rows(&self, f: &Turned, rows: &[[f32; 4]], u: f64, v: f64) -> [f32; 4] {
+        let (w, h) = (self.tex.w, self.tex.h);
+        let (fw, sw) = (w as f64, w + 1);
+        // Cerca del origen, que es donde está la textura.
+        let u = u - (u / fw).floor() * fw;
+        let v = v - (v / h as f64).floor() * h as f64;
+        let (lo, hi) = (v - f.hv, v + f.hv);
+        let (j0, j1) = (lo.floor() as i64, hi.ceil() as i64);
+        let mut at = j0.rem_euclid(h as i64) as usize;
+        let mut sum = [0.0f32; 4];
+        let mut area = 0.0;
+        for j in j0..j1 {
+            let row = &rows[at * sw..][..sw];
+            at = if at + 1 == h { 0 } else { at + 1 };
+            let (y0, y1) = ((j as f64).max(lo), ((j + 1) as f64).min(hi));
+            let Some((p, q)) = f.ends(0.5 * (y0 + y1) - v) else { continue };
+            let k = y1 - y0;
+            area += k * (q - p);
+            let (mut p, mut q, mut turns) = (u + p, u + q, 0.0f32);
+            if p < 0.0 || q >= fw {
+                let (a, b) = ((p / fw).floor(), (q / fw).floor());
+                (p, q, turns) = ((p - a * fw).max(0.0), (q - b * fw).max(0.0), (b - a) as f32);
+            }
+            let (pi, qi) = ((p as usize).min(w - 1), (q as usize).min(w - 1));
+            let (pf, qf) = ((p - pi as f64) as f32, (q - qi as f64) as f32);
+            let (p0, p1, q0, q1, all) = (&row[pi], &row[pi + 1], &row[qi], &row[qi + 1], &row[w]);
+            let k = k as f32;
+            for i in 0..4 {
+                // Primero lo que va de texel a texel, que en lo opaco sale justo.
+                sum[i] += k * ((q0[i] - p0[i] + turns * all[i]) + ((q1[i] - q0[i]) * qf - (p1[i] - p0[i]) * pf));
+            }
+        }
+        if area > 0.0 { let k = (1.0 / area) as f32; sum.map(|x| (x * k).max(0.0)) } else { [0.0; 4] }
     }
 
     /// Mean premultiplied colour over the footprint `f` of the pixel at `(u, v)`.
@@ -353,9 +442,16 @@ impl Shader for TexShader {
         !r.is_empty() && self.tex.periodic && self.tex.opaque && self.hu < FAR && self.hv < FAR && near(r.x0, r.y0) && near(r.x1, r.y0) && near(r.x0, r.y1) && near(r.x1, r.y1)
     }
 
+    /// Girada, cada píxel son decenas de filas de texels.
+    fn grain(&self) -> usize {
+        if self.turned.is_some() { TURNED_VALUES } else { BAND_VALUES as usize }
+    }
+
     fn row(&self, y: i32, x0: i32, out: &mut [f32]) {
         let m = &self.inv;
         let fy = y as f64 + 0.5;
+        let tex = &*self.tex;
+        let by_rows = self.turned.as_ref().filter(|f| tex.periodic && tex.w > 0 && tex.h > 0 && tex.w <= NARROW && 2.0 * f.hv <= TALL).map(|_| tex.rows());
         for (i, o) in out.chunks_exact_mut(4).enumerate() {
             let fx = (x0 + i as i32) as f64 + 0.5;
             let u = m.a * fx + m.c * fy + m.e;
@@ -363,7 +459,10 @@ impl Shader for TexShader {
             let c = if !(u.is_finite() && v.is_finite()) {
                 [0.0; 4]
             } else if let Some(f) = &self.turned {
-                self.mean_turned(f, u, v)
+                match by_rows {
+                    Some(rows) if u.abs() < FAR && v.abs() < FAR => self.mean_rows(f, rows, u, v),
+                    _ => self.mean_turned(f, u, v),
+                }
             } else {
                 self.tex.mean(u - self.hu, v - self.hv, u + self.hu, v + self.hv)
             };
@@ -557,5 +656,45 @@ mod tests {
         let n = Tex::new(&px, 2, 2, false);
         let m = n.mean(-1.0, 0.0, 1.0, 1.0);
         assert!((m[0] - 0.5).abs() < 1e-6 && (m[3] - 0.5).abs() < 1e-6);
+    }
+
+    /// La media girada, por la tabla de cada fila, es la de sumar los texels uno a uno según lo que
+    /// de cada fila queda dentro de la huella.
+    #[test]
+    fn turned_means_by_rows() {
+        let (w, h) = (128usize, 64usize);
+        let mut px = Vec::new();
+        for i in 0..w * h {
+            let k = (i as u32).wrapping_mul(0x9e37_79b1) >> 8;
+            px.extend([(k & 255) as f32 / 255.0, (k >> 8 & 255) as f32 / 255.0, 0.5, 1.0]);
+        }
+        let tex = Arc::new(Tex::new(&px, w, h, true));
+        for (size, turn) in [(3.0, 0.3), (12.8, 0.7), (12.8, -2.0), (25.6, 1.2), (40.0, 0.05), (45.0, 2.9)] {
+            let (s, c) = f64::sin_cos(turn);
+            let sh = TexShader::new(tex.clone(), Matrix::new(c * size, s * size, -s * size, c * size, 7.3, -11.9));
+            let f = sh.turned.as_ref().expect("girada");
+            assert!(2.0 * f.hv <= TALL);
+            for i in 0..40 {
+                let (u, v) = (-300.0 + 37.77 * i as f64, 911.0 - 53.31 * i as f64);
+                let got = sh.mean_rows(f, tex.rows(), u, v);
+                let (mut sum, mut area) = ([0.0f64; 4], 0.0);
+                for j in (v - f.hv).floor() as i64..(v + f.hv).ceil() as i64 {
+                    let (y0, y1) = ((j as f64).max(v - f.hv), ((j + 1) as f64).min(v + f.hv));
+                    let Some((p, q)) = f.across(0.5 * (y0 + y1) - v) else { continue };
+                    for x in (u + p).floor() as i64..(u + q).ceil() as i64 {
+                        let part = (((x + 1) as f64).min(u + q) - (x as f64).max(u + p)).max(0.0) * (y1 - y0);
+                        let at = (j.rem_euclid(h as i64) as usize * w + x.rem_euclid(w as i64) as usize) * 4;
+                        area += part;
+                        for k in 0..4 {
+                            sum[k] += part * px[at + k] as f64;
+                        }
+                    }
+                }
+                for k in 0..4 {
+                    assert!((got[k] as f64 - sum[k] / area).abs() < 1e-5, "{size} {turn} {i}: {got:?} {sum:?} {area}");
+                }
+                assert!(got[3] >= OPAQUE);
+            }
+        }
     }
 }
