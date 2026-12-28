@@ -536,7 +536,7 @@ impl Interp<'_> {
     fn paint_image(&mut self, img: &Image) {
         let _p = h1_core::prof!("image");
         self.clock();
-        if img.width == 0 || img.height == 0 {
+        if img.width == 0 || img.height == 0 || !img.marks() {
             return;
         }
         let (iw, ih) = (img.width as f64, img.height as f64);

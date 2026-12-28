@@ -505,6 +505,15 @@ impl Canvas {
         Canvas { layers: Vec::new(), scratch: Scratch::default(), probe: None, behind: None, clip_cache: None, clip_marks: Marks::default(), seams: None, seams_on: (0, IRect::EMPTY), tape: Some(Box::new(Tape::new(w, h))), listing: None, sheets: None }
     }
 
+    /// One that has `ground`, premultiplied, on it instead of being white.
+    pub fn recording_over(w: i32, h: i32, ground: [f32; 4]) -> Canvas {
+        let mut c = Canvas::recording(w, h);
+        if let Some(t) = c.tape() {
+            t.over_ground(ground);
+        }
+        c
+    }
+
     /// True when paint is being recorded instead of applied.
     #[inline]
     pub fn taping(&self) -> bool {
@@ -1477,10 +1486,10 @@ impl Canvas {
         }
     }
 
-    /// What `f` makes of each pixel once all that was recorded is painted over `ground`; `None` if
-    /// the canvas does not record.
-    pub fn into_plane(mut self, ground: [f32; 4], f: impl Fn(&[f32; 4]) -> f32 + Sync) -> Option<Vec<f32>> {
-        Some(self.tape.take()?.finish_plane(ground, f))
+    /// What `f` makes of each pixel once all that was recorded is painted; `None` if the canvas
+    /// does not record.
+    pub fn into_plane(mut self, f: impl Fn(&[f32; 4]) -> f32 + Sync) -> Option<Vec<f32>> {
+        Some(self.tape.take()?.finish_plane(f))
     }
 
     /// The page as 8-bit RGB, each pixel the mean of `k × k` of the canvas, and what its tape has

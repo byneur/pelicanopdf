@@ -146,7 +146,7 @@ impl Shading {
             _ => return None,
         };
         let ty = doc.key_int(dict, b"ShadingType")?;
-        let cs = ColorSpace::load(doc, &doc.resolve_key(dict, b"ColorSpace"), res)?;
+        let cs = ColorSpace::load(doc, &doc.resolve_key(dict, b"ColorSpace"), res).filter(|c| c.marks())?;
         if cs.is_pattern() {
             return None;
         }

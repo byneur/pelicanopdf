@@ -769,7 +769,7 @@ fn last_name(code: &Code, w: u32, p: Pos) -> Option<&Name> {
 fn space(code: &Code, w: u32, p: Pos) -> Space {
     match last_name(code, w, p).map(|n| n.as_bytes()) {
         None => Space::None,
-        Some(b"DeviceGray" | b"G" | b"DeviceRGB" | b"RGB" | b"DeviceCMYK" | b"CMYK" | b"Pattern") => Space::Device,
+        Some(b"DeviceGray" | b"DeviceRGB" | b"DeviceCMYK" | b"Pattern") => Space::Device,
         Some(_) => Space::Named,
     }
 }

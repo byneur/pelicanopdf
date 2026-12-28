@@ -2492,10 +2492,17 @@ impl Tape {
         }
     }
 
-    /// Paints everything over `ground`, premultiplied, and returns what `f` makes of each pixel.
-    pub fn finish_plane(mut self, ground: [f32; 4], f: impl Fn(&[f32; 4]) -> f32 + Sync) -> Vec<f32> {
+    /// What there is before anything is painted, premultiplied. To be told before anything is
+    /// recorded: a tape that grows long is played as it goes.
+    pub fn over_ground(&mut self, ground: [f32; 4]) {
+        debug_assert!(self.cmds.is_empty() && self.kept.is_empty());
         self.ground = Some(ground);
+    }
+
+    /// Paints everything and returns what `f` makes of each pixel.
+    pub fn finish_plane(mut self, f: impl Fn(&[f32; 4]) -> f32 + Sync) -> Vec<f32> {
         self.settle();
+        let ground = self.ground.unwrap_or_default();
         self.ripen();
         if !self.kept.is_empty() {
             self.play();

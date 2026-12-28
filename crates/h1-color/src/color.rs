@@ -511,6 +511,26 @@ impl ColorSpace {
         }
     }
 
+    /// The device space an inline image calls by this short name. Elsewhere the name is like any
+    /// other, and only stands for the space if the resources have nothing called so.
+    pub fn short(name: &[u8]) -> Option<ColorSpace> {
+        match name {
+            b"G" => Some(ColorSpace::Gray),
+            b"RGB" => Some(ColorSpace::Rgb),
+            b"CMYK" => Some(ColorSpace::Cmyk),
+            _ => None,
+        }
+    }
+
+    /// Whether painting with it leaves any mark: the colorant None never does.
+    pub fn marks(&self) -> bool {
+        match self {
+            ColorSpace::Tint { none, .. } => !none,
+            ColorSpace::Indexed { base, .. } => base.marks(),
+            _ => true,
+        }
+    }
+
     /// Loads a colour space from an operand of `cs`, an image dictionary
     /// or a shading. Names are looked up in `res` first.
     pub fn load(doc: &Document, obj: &Object, res: Option<&Dict>) -> Option<Arc<ColorSpace>> {
@@ -524,15 +544,14 @@ impl ColorSpace {
         let obj = doc.resolve(obj);
         if let Some(name) = obj.as_name() {
             return Some(Arc::new(match name {
-                b"DeviceGray" | b"G" | b"CalGray" => ColorSpace::Gray,
-                b"DeviceRGB" | b"RGB" | b"CalRGB" => ColorSpace::Rgb,
-                b"DeviceCMYK" | b"CMYK" => ColorSpace::Cmyk,
+                b"DeviceGray" | b"CalGray" => ColorSpace::Gray,
+                b"DeviceRGB" | b"CalRGB" => ColorSpace::Rgb,
+                b"DeviceCMYK" => ColorSpace::Cmyk,
                 b"Pattern" => ColorSpace::Pattern(None),
                 _ => {
-                    let o = resource(doc, res, b"ColorSpace", name)?;
-                    if o.as_name() == Some(name) {
-                        return None;
-                    }
+                    let Some(o) = resource(doc, res, b"ColorSpace", name).filter(|o| o.as_name() != Some(name)) else {
+                        return ColorSpace::short(name).map(Arc::new);
+                    };
                     return ColorSpace::load_depth(doc, &o, res, depth + 1);
                 }
             }));

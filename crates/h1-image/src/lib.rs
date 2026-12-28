@@ -16,7 +16,7 @@ mod unfilter;
 
 use convert::Blend;
 use h1_core::doc::Document;
-use h1_core::object::{Dict, ObjRef, Object, Stream, StreamData};
+use h1_core::object::{Dict, Name, ObjRef, Object, Stream, StreamData};
 use h1_core::sys::pool;
 use paint::{Alpha, Canvas, Painter};
 use reduce::Grid;
@@ -228,6 +228,11 @@ impl Image {
         layers.into_iter().flatten().filter_map(|l| Some((l, l.eager(doc)?)))
     }
 
+    /// Whether it can leave any mark: one whose only colorant is None does not.
+    pub fn marks(&self) -> bool {
+        self.base.cs.as_ref().is_none_or(|c| c.marks())
+    }
+
     /// An inline image. `dict` has the keys and names as written, short or long; `data` is what lies
     /// between ID and EI; named colour spaces are looked up in `res`.
     pub fn load_inline(doc: &Document, dict: &Dict, data: &[u8], res: Option<&Dict>) -> Option<Image> {
@@ -242,8 +247,21 @@ impl Image {
             (b"I", b"Interpolate"),
             (b"W", b"Width"),
         ];
+        // The short names of the spaces mean what they do here, whatever the resources call so.
+        let long = |o: &Object| match o.as_name() {
+            Some(b"G") => Object::Name(Name::new(b"DeviceGray")),
+            Some(b"RGB") => Object::Name(Name::new(b"DeviceRGB")),
+            Some(b"CMYK") => Object::Name(Name::new(b"DeviceCMYK")),
+            _ => o.clone(),
+        };
         let mut full = Dict::new();
         for (k, v) in dict.iter() {
+            let spaces = match v {
+                _ if !matches!(k.as_bytes(), b"CS" | b"ColorSpace") => None,
+                Object::Array(a) => Some(Object::Array(Arc::new(a.iter().map(long).collect()))),
+                o => Some(long(o)),
+            };
+            let v = spaces.as_ref().unwrap_or(v);
             match KEYS.iter().find(|(short, _)| *short == k.as_bytes()) {
                 Some((_, long)) if dict.contains(long) => {}
                 Some((_, long)) => full.insert(long, v.clone()),

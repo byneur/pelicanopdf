@@ -107,6 +107,12 @@ pub enum Pattern {
     Shading { shading: Arc<Shading>, matrix: Matrix },
 }
 
+/// The pattern that paints nothing.
+fn no_paint() -> Arc<Pattern> {
+    let form = Form { key: 0, content: Arc::from(&[][..]), heavy: None, resources: None, matrix: Matrix::IDENTITY, bbox: Rect::EMPTY, group: None, oc: None };
+    Arc::new(Pattern::Tiling(Tiling { form: Arc::new(form), paint_type: 1, xstep: 0.0, ystep: 0.0 }))
+}
+
 pub struct MaskSpec {
     pub form: Arc<Form>,
     pub luminosity: bool,
@@ -123,6 +129,9 @@ pub struct MaskState {
     rect: IRect,
     /// Whether `rect` is all that paint can reach while the mask is set: its form cuts nothing off.
     whole: bool,
+    /// The forms that were being painted when it was set. Those begun later, and painted through
+    /// it, are not what it is part of: it may well paint them too.
+    within: Vec<usize>,
     done: OnceLock<Option<Arc<SoftMask>>>,
 }
 
@@ -1114,13 +1123,13 @@ impl<'a> Interp<'a> {
             b"cs" | b"CS" => {
                 if let Some(Object::Name(n)) = st.last() {
                     let cs = match n.as_bytes() {
-                        b"DeviceGray" | b"G" => Some(self.gray.clone()),
-                        b"DeviceRGB" | b"RGB" => Some(self.rgb.clone()),
-                        b"DeviceCMYK" | b"CMYK" => Some(self.cmyk.clone()),
+                        b"DeviceGray" => Some(self.gray.clone()),
+                        b"DeviceRGB" => Some(self.rgb.clone()),
+                        b"DeviceCMYK" => Some(self.cmyk.clone()),
                         b"Pattern" => Some(Arc::new(ColorSpace::Pattern(None))),
                         _ => match self.lookup(Cat::ColorSpace, n) {
                             Res::Cs(c) => Some(c),
-                            _ => None,
+                            _ => ColorSpace::short(n.as_bytes()).map(Arc::new),
                         },
                     };
                     if let Some(cs) = cs {
@@ -1248,10 +1257,10 @@ impl<'a> Interp<'a> {
                     }
                     let whole = rect == reach;
                     // One that was all there was to reach may have been found to be no mask at all.
-                    let same = |m: &&Arc<MaskState>| Arc::ptr_eq(&m.spec, spec) && m.ctm == gs.ctm && m.rect.intersect(&rect) == rect && (whole || !m.whole);
+                    let same = |m: &&Arc<MaskState>| Arc::ptr_eq(&m.spec, spec) && m.ctm == gs.ctm && m.within == self.active && m.rect.intersect(&rect) == rect && (whole || !m.whole);
                     // Within its own form a mask counts for nothing (see `render_mask`).
                     let known = if self.active.contains(&spec.form.key) { None } else { self.masks.iter().find(same) };
-                    Some(known.cloned().unwrap_or_else(|| Arc::new(MaskState { spec: spec.clone(), ctm: gs.ctm, rect, whole, done: OnceLock::new() })))
+                    Some(known.cloned().unwrap_or_else(|| Arc::new(MaskState { spec: spec.clone(), ctm: gs.ctm, rect, whole, within: self.active.clone(), done: OnceLock::new() })))
                 }
             };
         }
@@ -1265,9 +1274,9 @@ impl<'a> Interp<'a> {
         }
         let rgb = cs.to_rgb(comps);
         let p = if stroke { &mut self.t.gs.stroke } else { &mut self.t.gs.fill };
+        p.pattern = (!cs.marks()).then(no_paint);
         p.cs = cs;
         p.rgb = rgb;
-        p.pattern = None;
     }
 
     /// The colour `v` of the red, green and blue of the device.
@@ -1309,20 +1318,13 @@ impl<'a> Interp<'a> {
                 let p = if stroke { &mut self.t.gs.stroke } else { &mut self.t.gs.fill };
                 p.rgb = rgb;
                 // An unusable pattern paints nothing.
-                p.pattern = Some(pat.unwrap_or_else(|| {
-                    Arc::new(Pattern::Tiling(Tiling {
-                        form: Arc::new(Form { key: 0, content: Arc::from(&[][..]), heavy: None, resources: None, matrix: Matrix::IDENTITY, bbox: Rect::EMPTY, group: None, oc: None }),
-                        paint_type: 1,
-                        xstep: 0.0,
-                        ystep: 0.0,
-                    }))
-                }));
+                p.pattern = Some(pat.unwrap_or_else(no_paint));
             }
             _ => {
                 let rgb = cs.to_rgb(&comps[..k]);
                 let p = if stroke { &mut self.t.gs.stroke } else { &mut self.t.gs.fill };
                 p.rgb = rgb;
-                p.pattern = None;
+                p.pattern = (!cs.marks()).then(no_paint);
             }
         }
     }
@@ -1862,6 +1864,13 @@ impl<'a> Interp<'a> {
     }
 
     fn render_mask(&mut self, ms: &MaskState) -> Option<Arc<SoftMask>> {
+        let active = std::mem::replace(&mut self.active, ms.within.clone());
+        let m = self.render_mask_within(ms);
+        self.active = active;
+        m
+    }
+
+    fn render_mask_within(&mut self, ms: &MaskState) -> Option<Arc<SoftMask>> {
         let _p = h1_core::prof!("mask.render");
         let spec = &ms.spec;
         let lum = |c: [f32; 3]| 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2];
@@ -1907,7 +1916,7 @@ impl<'a> Interp<'a> {
         let taped = !h1_core::sys::shared_out() && rect.width() as i64 * rect.height() as i64 >= MASK_TAPED;
         let (canvas, clip, ctm) = if taped {
             let (w, h) = (rect.width(), rect.height());
-            (Canvas::recording(w, h), IRect::new(0, 0, w, h), ms.ctm.then(&Matrix::translate(-rect.x0 as f64, -rect.y0 as f64)))
+            (Canvas::recording_over(w, h, ground), IRect::new(0, 0, w, h), ms.ctm.then(&Matrix::translate(-rect.x0 as f64, -rect.y0 as f64)))
         } else {
             let mut canvas = Canvas::transparent(rect);
             if luminosity {
@@ -1929,7 +1938,7 @@ impl<'a> Interp<'a> {
             }
         });
         let data: Vec<f32> = if taped {
-            canvas.into_plane(ground, value)?
+            canvas.into_plane(value)?
         } else {
             canvas.layers[0].px().as_chunks::<4>().0.iter().map(value).collect()
         };

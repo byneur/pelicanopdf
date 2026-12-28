@@ -198,7 +198,7 @@ pub struct Layer {
     stages: Vec<Stage>,
     codec_params: Option<Arc<Dict>>,
     bpc: u32,
-    cs: Option<Arc<ColorSpace>>,
+    pub(crate) cs: Option<Arc<ColorSpace>>,
     decode: Option<Vec<f64>>,
     key: Option<Vec<(u32, u32)>>,
     pub role: Role,

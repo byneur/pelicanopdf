@@ -1,3 +1,4 @@
+// Cambiado en PelicanoPDF por byneur; el original es de H1st0ry PDF 0.1.8, de felipe9962.
 //! PDF functions (ISO 32000-1, 7.10): sampled, exponential, stitching and
 //! PostScript calculator functions.
 
@@ -336,6 +337,9 @@ impl Function {
     }
 }
 
+/// With more inputs between two samples than these, not every corner around the point is looked at.
+const MOST_CORNERS: usize = 12;
+
 impl Sampled {
     fn eval(&self, x: &[f64], domain: &[f64], out: &mut [f64]) {
         let m = x.len();
@@ -362,30 +366,47 @@ impl Sampled {
         for o in out.iter_mut() {
             *o = 0.0;
         }
-        if m > 12 {
-            // Too many corners for multilinear interpolation: nearest.
+        let mut add = |off: usize, w: f64| {
             for (j, o) in out.iter_mut().enumerate() {
-                *o = self.samples.get(base + j).copied().unwrap_or(0.0) as f64;
+                *o += w * self.samples.get(off + j).copied().unwrap_or(0.0) as f64;
             }
+        };
+        // Only the inputs that fall between two samples count.
+        let mut between = [(0.0f64, 0usize); MAX_ARITY];
+        let mut k = 0;
+        for i in 0..m {
+            if frac[i] > 0.0 {
+                between[k] = (frac[i], stride[i]);
+                k += 1;
+            }
+        }
+        let between = &mut between[..k];
+        if k > MOST_CORNERS {
+            // The corners of the cell are too many. It is cut into simplices, and the point is worked
+            // out from the corners of its own: one more than the inputs. Going up one input at a time,
+            // from the one that has come furthest to the one that has come least.
+            between.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let (mut left, mut off) = (1.0, base);
+            for &(f, step) in between.iter() {
+                add(off, left - f);
+                left = f;
+                off += step;
+            }
+            add(off, left);
         } else {
-            for corner in 0..1usize << m {
+            for corner in 0..1usize << k {
                 let mut w = 1.0;
                 let mut off = base;
-                for i in 0..m {
+                for (i, &(f, step)) in between.iter().enumerate() {
                     if corner >> i & 1 == 1 {
-                        w *= frac[i];
-                        if self.size[i] > 1 {
-                            off += stride[i];
-                        }
+                        w *= f;
+                        off += step;
                     } else {
-                        w *= 1.0 - frac[i];
+                        w *= 1.0 - f;
                     }
                 }
-                if w == 0.0 {
-                    continue;
-                }
-                for (j, o) in out.iter_mut().enumerate() {
-                    *o += w * self.samples.get(off + j).copied().unwrap_or(0.0) as f64;
+                if w != 0.0 {
+                    add(off, w);
                 }
             }
         }
