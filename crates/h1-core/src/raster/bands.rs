@@ -35,12 +35,12 @@ pub(super) const SSAA_HUGE_SHAPE: usize = 65536;
 pub(super) const SSAA_CHUNK_ROWS: usize = 16;
 /// Sample lines to a pixel row in [`ssaa_chunk`], from the fewest to the most: even counts, and
 /// none a multiple of five (see [`phases`]).
-pub(super) const LINES: [usize; 6] = [14, 16, 24, 32, 48, 64];
-const MOST_LINES: usize = 64;
+pub(super) const LINES: [usize; 8] = [14, 16, 24, 32, 48, 64, 128, 192];
+const MOST_LINES: usize = 192;
 /// Chains through a pixel that one sample line is for.
-const CHAINS_A_LINE: f64 = 5.0;
+const CHAINS_A_LINE: f64 = 2.5;
 /// Steps along chains, to a pixel row, past which lines are spared.
-const LINE_STEPS: f64 = (1u64 << 25) as f64;
+const LINE_STEPS: f64 = (1u64 << 27) as f64;
 
 /// Sample lines to a pixel row for rows `width` wide whose pixels have each `crowd` chains running
 /// through them. What a row covers is exact along a line and guessed between two, and between two
